@@ -65,6 +65,10 @@ Trois usages :
   duel d'essai (`essayer_un_duel`) ; ne pas retirer ce garde-fou ni le verrou entre workers. `ocgcore` ne bouge
   qu'avec l'image (revue à part). `GET /version` et les `versions` de chaque partie donnent les commits réellement en
   service : ils servent à l'offre de source AGPL et sont stockés avec chaque replay.
+- Numéros de cartes : l'application connaît une carte récente sous son vrai numéro, Project Ignis sous un provisoire.
+  `solver/numeros.py` les relie (YGOProDeck, à chaque mise à jour) ; le moteur lit alors la carte et son script sous le
+  numéro de l'application. Les parties enregistrées avant n'ont pas `numeros` dans leurs versions et se jouent avec
+  `anciensNumeros` (cartes reliées sans effet) : ne retirer aucune entrée de `solver/numeros_connus.json`.
 - `./mettre_a_jour_cartes.sh` avance les épingles de l'image (`build_core.sh`, `NOTICE.md`), reconstruit `vendor/`
   et relance les tests ; utile pour que les tests et un conteneur neuf partent de données récentes.
 - Le contrat de sortie de `/generer` et de `/simulation/graphe` doit rester valide pour
@@ -80,8 +84,44 @@ Trois usages :
 - Le jeton `COMBO_SOLVER_TOKEN` est obligatoire : sans lui, le service répond 503.
 - Ne jamais journaliser de jeton ni de donnée utilisateur (deck, main, choix).
 - Le dossier est publié tel quel dans le dépôt public `guillaumebarbas/trainmymat-combo-solver` : n'y mettre ni
-  secret ni donnée privée. `SOURCE` (`app.py`) et `GET /version` forment l'offre de source AGPL affichée par le
-  simulateur ; publier chaque version déployée.
+  secret ni donnée privée. Ce dépôt reste public : c'est l'offre de source AGPL, proposée dans la page À propos du
+  front (`DEPOT_SOURCE_MOTEUR`) ; `SOURCE` (`app.py`) et `GET /version` donnent le dépôt et le commit en service.
+  Publier chaque version déployée.
+
+## Dépôts d'origine
+
+Le service n'est pas un fork : il télécharge ces dépôts à des commits épinglés (`build_core.sh`, cités par
+`NOTICE.md`) et ne versionne que son propre code. On le tient à jour par rapport à eux.
+
+| Composant | Dépôt d'origine | Épingle | Mise à jour |
+|---|---|---|---|
+| Moteur de règles ocgcore (C++) | https://github.com/edo9300/ygopro-core | `OCGCORE_COMMIT` | à la main : `./mettre_a_jour_cartes.sh --moteur`, puis image redéployée |
+| Scripts des cartes (Lua) | https://github.com/ProjectIgnis/CardScripts | `SCRIPTS_COMMIT` | en service : au démarrage et chaque nuit (3 h 30) |
+| Base des cartes | https://github.com/ProjectIgnis/BabelCDB | `CDB_COMMIT` | en service : au démarrage et chaque nuit |
+| Textes système (`config/strings.conf`) | https://github.com/ProjectIgnis/Distribution | `DISTRIBUTION_COMMIT` | en service : au démarrage et chaque nuit |
+| Moteur livré aux joueurs d'EDOPro (référence, « Update core to … ») | https://github.com/ProjectIgnis/bin | — | à surveiller |
+| Vrais numéros des cartes récentes (`beta_id`) | API YGOProDeck | `solver/numeros_connus.json` | en service : chaque nuit |
+
+- Le moteur du service ne doit jamais être plus ancien que celui d'EDOPro : les scripts de Project Ignis sont écrits
+  pour lui. Un moteur en retard joue des cartes sans effet, sans erreur visible.
+- `edo9300/edopro` (le jeu) embarque le même moteur ; `ProjectIgnis/EDOPro` et `ProjectIgnis/EDOPro-Core` ne sont que
+  des miroirs archivés.
+- État en service : admin, onglet Cartes, « Moteur du simulateur » (lu chaque nuit après la mise à jour des cartes), ou
+  `GET /amont` (`solver/amont.py`). `etat` vaut `a-jour`, `mise-a-jour-disponible`, `action-requise` ou `inconnu`.
+
+### Démarche quand le service est désynchronisé
+
+1. Moteur en retard (`mise-a-jour-disponible`, ou `action-requise` avec « plus ancien qu'EDOPro ») :
+   `./mettre_a_jour_cartes.sh --moteur` (épingles, `vendor/`, `numeros_connus.json`, tests), commit, publication
+   ci-dessous, puis redéploiement de `combo-solver` dans Coolify. Le backend revérifie les replays enregistrés la nuit
+   suivante (versions changées) ; l'admin peut aussi lancer « Vérifier les replays ».
+2. Mise à jour des cartes refusée (`derniereErreur`) : lire le message. Des scripts « qui ne se chargent plus »
+   demandent un moteur plus récent : étape 1. Un dépôt injoignable se rattrape seul la nuit suivante.
+3. Données en retard de plus d'un jour et demi sans erreur : vérifier que le job de nuit du backend tourne
+   (`COMBO_SOLVER_CARTES_SYNC_ENABLED`, `COMBO_SOLVER_CARTES_AUTO=1` dans l'image).
+4. Cartes sans effet (liste admin) : `inconnue` = Project Ignis ne l'a pas encore, ou elle porte un autre nom sans
+   `beta_id` (ajouter `"<numéro app>": <numéro moteur>` à `solver/numeros_connus.json`) ; `sans script` ou
+   `script en erreur` = attendre Project Ignis, ou moteur trop ancien (étape 1).
 
 ## Publication
 

@@ -17,6 +17,8 @@ TrainMyMat.
 | `POST /simulation/graphe` | Graphe de combos tiré des lignes d'un arbre de simulation : même partie que `/simulation/etat`, plus `lignes` (1 à 30 suites de `choix` nommées), `joueur` (joueur suivi : 1 quand on joue en second), `titre` et `limites` ; une branche par ligne, les débuts communs partagés, les cartes de l'autre joueur en nœuds `adverse`. Réponse `{graphe, stats}` ; 400 si une ligne ne se rejoue pas. |
 | `POST /generer` | Graphe de combos à partir d'un deck et d'une main (exploration bornée des lignes de jeu). |
 | `POST /cartes/mettre-a-jour` | Amène les données de cartes (CardScripts, BabelCDB, `strings.conf`) sur les derniers commits de Project Ignis : téléchargement à côté, duel d'essai, puis mise en service d'un bloc. `statut` : `a-jour`, `mise-a-jour` (avec `avant`) ou `en-cours` ; `versions` en service après l'appel, `secondes`. 502 si les dépôts sont injoignables ou si le duel d'essai rate : les données en service ne changent pas. |
+| `POST /cartes/couverture` | `{codes}` : cartes de l'application (au plus 40 000). Renvoie celles que le moteur relie à un numéro provisoire (`reliees`), ne connaît pas (`inconnues`), connaît sans script (`sansScript`) ou dont le script ne se charge pas (`scriptsEnErreur`) : les trois dernières se jouent sans effet. |
+| `GET /amont` | Moteur et données en service comparés à leurs dépôts d'origine et au moteur d'EDOPro (`composants`, `moteurEdopro`, `derniereErreur`, `etat`). Appels anonymes à GitHub, seulement pour ce qui a changé. |
 | `GET /version` | Commits du moteur, des scripts et de la base de cartes **en service**, et de ce service (`service`), avec l'adresse de ce dépôt (`source`). |
 | `GET /health` | Sonde de disponibilité. |
 
@@ -62,6 +64,15 @@ curl -s localhost:8002/simulation/etat -H 'content-type: application/json' -H 'X
 
 Le service n'a pas vocation à être exposé sur Internet : seul le backend TrainMyMat l'appelle, avec le jeton.
 
+## Dépôts d'origine
+
+Ce dépôt n'est pas un fork : `build_core.sh` télécharge, à des commits épinglés, le moteur de règles
+[edo9300/ygopro-core](https://github.com/edo9300/ygopro-core) et les données de Project Ignis
+([CardScripts](https://github.com/ProjectIgnis/CardScripts), [BabelCDB](https://github.com/ProjectIgnis/BabelCDB),
+[Distribution](https://github.com/ProjectIgnis/Distribution)). [ProjectIgnis/bin](https://github.com/ProjectIgnis/bin)
+dit quel moteur reçoivent les joueurs d'EDOPro : celui du service ne doit pas être plus ancien. `GET /amont` compare ce
+qui est en service à ces dépôts ; la démarche à suivre est dans `AGENTS.md`.
+
 ## Mettre à jour les cartes
 
 Les données de cartes suivent Project Ignis sans reconstruire l'image (`solver/cartes.py`) : au démarrage du
@@ -72,16 +83,33 @@ chaque worker recharge son moteur à sa requête suivante. Seuls le dossier en s
 Un combo enregistré avec d'anciens scripts peut ne plus se rejouer à l'identique : le backend revérifie les replays
 après chaque changement de versions.
 
+### Numéros des cartes
+
+À la sortie d'un set, l'application a le vrai numéro d'une carte des semaines avant Project Ignis, qui garde un numéro
+provisoire. `solver/numeros.py` relie les deux, d'après les dernières cartes de YGOProDeck (`beta_id`, sinon nom
+anglais exact), à chaque passage de la mise à jour, que les données aient changé ou non (`numeros.json` du dossier des
+données téléchargées). Une source injoignable garde les numéros en service. `solver/numeros_connus.json` est le point
+de départ d'un conteneur neuf.
+
+Une partie enregistrée avant cette correspondance n'a pas `numeros` dans ses versions : `anciensNumeros: true` la joue
+comme à l'époque, ces cartes sans effet. Sans ce champ, une partie qui diverge est rejouée de cette façon avant d'être
+déclarée divergente. `cartesInconnues`, dans la réponse de `/simulation/etat`, liste les cartes sans effet.
+
 Les données de l'image restent épinglées dans `build_core.sh` (point de départ d'un conteneur neuf, et données des
 tests). Pour avancer ces épingles :
 
 ```bash
 ./mettre_a_jour_cartes.sh             # derniers commits de CardScripts, BabelCDB et strings.conf, build, tests
+./mettre_a_jour_cartes.sh --moteur    # en plus, dernier commit du moteur ocgcore (edo9300/ygopro-core)
 ./mettre_a_jour_cartes.sh --sans-tests
 ```
 
-Le script réécrit les épingles de `build_core.sh` et les commits cités par `NOTICE.md` ; le moteur `ocgcore`
-reste épinglé.
+Le script réécrit les épingles de `build_core.sh` et les commits cités par `NOTICE.md`, et complète
+`solver/numeros_connus.json` ; le moteur `ocgcore` ne change qu'avec `--moteur`.
+
+Avant de mettre de nouvelles données en service, le duel d'essai charge aussi tous les scripts : une carte qui se
+chargeait et ne se charge plus (script écrit pour un moteur plus récent) fait refuser la mise à jour. Les erreurs de
+script rencontrées en partie sont journalisées, une fois chacune.
 
 ## Tests
 
