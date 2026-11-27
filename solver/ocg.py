@@ -8,11 +8,17 @@ reconstruite en rejouant la même suite de réponses depuis un duel neuf
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
+import re
 import sqlite3
 import struct
 import sys
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
+
+logger = logging.getLogger("combo-solver")
 
 VENDOR = Path(os.environ.get("COMBO_SOLVER_VENDOR", Path(__file__).resolve().parent.parent / "vendor"))
 
@@ -167,24 +173,79 @@ def chemins_cdb(dossier: Path) -> list[Path]:
     return [dossier / "cards.cdb", *sorted(dossier.glob("release-*.cdb")), *sorted(dossier.glob("prerelease-*.cdb"))]
 
 
+MAX_JETONS_PAR_CARTE = 9
+OCG_LOG_TYPE_ERROR = 0  # erreur d'un script de carte (Lua), les autres types sont des messages de débogage
+MAX_ERREURS_JOURNALISEES = 200  # messages distincts par processus : le journal ne se remplit pas d'une même panne
+TAILLE_LOT_CHARGEMENT = 300  # cartes par duel quand on vérifie le chargement de tous les scripts (15 000 en 2 s)
+# Illustration alternative : alias à moins de 10 du code (règle d'ocgcore, `interpreter::register_card`).
+ECART_ILLUSTRATIONS = 10
+
+
 class CardDatabase:
     """Lit les données de cartes BabelCDB et les textes d'effets (anglais).
 
     `cards.cdb` ne contient pas les sorties les plus récentes : elles sont dans `release-*.cdb`, puis
-    `prerelease-*.cdb`. La première base qui connaît un code l'emporte.
+    `prerelease-*.cdb`. La première base qui connaît un code l'emporte. `numeros` relie le numéro d'une carte dans
+    l'application à celui du moteur (`numeros.py`) : il ne sert qu'aux codes qu'aucune base ne connaît.
     """
 
-    def __init__(self, chemins: list[Path] | None = None):
+    def __init__(self, chemins: list[Path] | None = None, numeros: Mapping[int, int] | None = None):
         self.chemins = chemins or chemins_cdb(VENDOR / "cdb")
+        self.numeros = dict(numeros or {})
         self._connexions = [sqlite3.connect(chemin, check_same_thread=False) for chemin in self.chemins]
         self._cache: dict[int, tuple | None] = {}
         self._textes: dict[int, tuple] = {}
+        self._codes: dict[int, int] = {}
 
     def donnees(self, code: int) -> tuple | None:
         if code not in self._cache:
-            self._cache[code] = self._premiere(
-                "select id, alias, setcode, type, atk, def, level, race, attribute from datas where id = ?", code)
+            self._cache[code] = self._lire_donnees(self.code_moteur(code))
         return self._cache[code]
+
+    def code_moteur(self, code: int) -> int:
+        """Code sous lequel les bases et les scripts connaissent la carte : `code` lui-même, sauf numéro relié."""
+        if code not in self._codes:
+            self._codes[code] = self._relier(code)
+        return self._codes[code]
+
+    def _relier(self, code: int) -> int:
+        if self._lire_donnees(code):
+            return code
+        relie = self.numeros.get(code)
+        if relie is not None:
+            return relie if self._lire_donnees(relie) else code
+        # Un script numérote ses Jetons juste après sa carte (`id+1`).
+        for ecart in range(1, MAX_JETONS_PAR_CARTE + 1):
+            relie = self.numeros.get(code - ecart)
+            jeton = self._lire_donnees(relie + ecart) if relie is not None else None
+            if jeton and jeton[3] & TYPE_TOKEN:
+                return relie + ecart
+        return code
+
+    def code_script(self, code: int) -> int:
+        """Code du script que le moteur charge pour la carte : celui de l'originale pour une illustration alternative."""
+        moteur = self.code_moteur(code)
+        ligne = self._lire_donnees(moteur)
+        alias = ligne[1] if ligne else 0
+        return alias if alias and abs(moteur - alias) < ECART_ILLUSTRATIONS else moteur
+
+    def cartes(self) -> Iterable[tuple[int, str, int]]:
+        """(code, nom anglais, type) de chaque carte des bases, hors illustrations alternatives ; un code par carte.
+
+        Un alias lointain n'est pas une illustration : « le nom de cette carte est considéré comme… ».
+        """
+        vus: set[int] = set()
+        for connexion in self._connexions:
+            for code, nom, type_ in connexion.execute(
+                    "select d.id, t.name, d.type from datas d join texts t on t.id = d.id"
+                    " where d.alias = 0 or abs(d.id - d.alias) >= ?", (ECART_ILLUSTRATIONS,)):
+                if code not in vus:
+                    vus.add(code)
+                    yield code, nom, type_
+
+    def _lire_donnees(self, code: int) -> tuple | None:
+        return self._premiere(
+            "select id, alias, setcode, type, atk, def, level, race, attribute from datas where id = ?", code)
 
     def _premiere(self, requete: str, code: int) -> tuple | None:
         for connexion in self._connexions:
@@ -212,7 +273,7 @@ class CardDatabase:
 
     def _texte(self, code: int) -> tuple:
         if code not in self._textes:
-            ligne = self._premiere("select * from texts where id = ?", code)
+            ligne = self._premiere("select * from texts where id = ?", self.code_moteur(code))
             self._textes[code] = ligne[1:] if ligne else (None,) * 18
         return self._textes[code]
 
@@ -254,6 +315,14 @@ class ScriptLibrary:
         return self._cache[nom]
 
 
+@dataclass(frozen=True)
+class _NumerosDuel:
+    """Numéros propres à un duel, que le moteur désigne par son identifiant (`payload`) à chaque lecture."""
+    # Code du moteur → code de l'application, à réécrire dans les scripts : les cartes se citent par leur numéro.
+    reecrits: dict[int, int] = field(default_factory=dict)
+    inconnues: frozenset[int] = frozenset()  # cartes jouées sans données ni script
+
+
 class Engine:
     """Ressources partagées entre duels : bibliothèque native, CDB et scripts."""
 
@@ -264,14 +333,18 @@ class Engine:
         self.scripts = scripts or ScriptLibrary()
         self.chaines = chaines or SystemStrings()
         self._setcodes: dict[int, ctypes.Array] = {}
+        self._numeros: dict[int, _NumerosDuel] = {}
+        self._dernier_duel = 0
         # Les callbacks doivent rester référencés tant que des duels existent.
         self._lecteur_cartes = DataReader(self._lire_carte)
         self._lecteur_cartes_fini = DataReaderDone(lambda payload, data: None)
         self._lecteur_scripts = ScriptReader(self._lire_script)
-        self._journal = LogHandler(lambda payload, texte, type_: None)
+        self._capture: list[str] | None = None
+        self._erreurs_journalisees: set[str] = set()
+        self._journal = LogHandler(self._noter_journal)
 
     def _lire_carte(self, payload, code, data_ptr):
-        ligne = self.base.donnees(code)
+        ligne = None if code in self._numeros_du_duel(payload).inconnues else self.base.donnees(code)
         data = data_ptr.contents
         data.code = code
         data.setcodes = self._codes_archetype(code, ligne[2] if ligne else 0)
@@ -289,6 +362,35 @@ class Engine:
         data.defense = 0 if type_ & TYPE_LINK else def_
         data.link_marker = def_ if type_ & TYPE_LINK else 0
 
+    def _noter_journal(self, payload, texte, type_):
+        """Erreur d'un script : gardée pendant une vérification, sinon journalisée une fois (carte sans son effet)."""
+        if type_ != OCG_LOG_TYPE_ERROR:
+            return
+        message = (texte or b"").decode(errors="replace")[:300]
+        if self._capture is not None:
+            self._capture.append(message)
+        elif message not in self._erreurs_journalisees and len(self._erreurs_journalisees) < MAX_ERREURS_JOURNALISEES:
+            self._erreurs_journalisees.add(message)
+            logger.warning("Script de carte en erreur, carte jouée sans son effet : %s", message)
+
+    def erreurs_de_chargement(self, codes: Iterable[int]) -> dict[int, str]:
+        """Cartes dont le script ne se charge pas, avec la première erreur : par lots, chaque lot dans un duel neuf."""
+        codes = sorted(set(codes))
+        erreurs: dict[int, str] = {}
+        for debut in range(0, len(codes), TAILLE_LOT_CHARGEMENT):
+            lot = codes[debut:debut + TAILLE_LOT_CHARGEMENT]
+            duel = self.creer_duel(cartes=lot)
+            try:
+                for code in lot:
+                    self._capture = []
+                    duel.ajouter_carte(code, 0, LOCATION_DECK)
+                    if self._capture:
+                        erreurs[code] = self._capture[0]
+            finally:
+                self._capture = None
+                duel.fermer()
+        return erreurs
+
     def _codes_archetype(self, code: int, setcode: int):
         if code not in self._setcodes:
             valeurs = [v for v in ((setcode >> (16 * i)) & 0xFFFF for i in range(4)) if v] + [0]
@@ -296,19 +398,60 @@ class Engine:
         return ctypes.cast(self._setcodes[code], ctypes.POINTER(ctypes.c_uint16))
 
     def _lire_script(self, payload, duel, nom):
-        contenu = self.scripts.lire(nom.decode())
+        contenu = self._script(nom.decode(), self._numeros_du_duel(payload))
         if contenu is None:
             return 0
         return self.lib.OCG_LoadScript(duel, contenu, len(contenu), nom)
 
+    def _script(self, nom: str, numeros: _NumerosDuel) -> bytes | None:
+        carte = re.fullmatch(r"(.*\bc)(\d+)\.lua", nom)
+        if carte:
+            code = int(carte[2])
+            if code in numeros.inconnues:
+                return None
+            nom = f"{carte[1]}{self.base.code_moteur(code)}.lua"
+        contenu = self.scripts.lire(nom)
+        if contenu is None or not numeros.reecrits:
+            return contenu
+        return re.sub(rb"\b\d{5,9}\b", lambda m: b"%d" % numeros.reecrits.get(int(m[0]), int(m[0])), contenu)
+
+    def _numeros_du_duel(self, payload: int | None) -> _NumerosDuel:
+        return self._numeros.get(payload or 0) or _NumerosDuel()
+
+    def _reecrits(self, cartes: Iterable[int]) -> dict[int, int]:
+        presentes = set(cartes)
+        relies = {self.base.code_moteur(code): code for code in presentes}
+        # Une carte présente sous les deux numéros garde ses scripts tels quels.
+        return {moteur: code for moteur, code in relies.items() if moteur != code and moteur not in presentes}
+
     def creer_duel(self, seed: int = 1, *, graines: tuple[int, int, int, int] | None = None,
-                   flags: int = DUEL_MODE_MR5 | DUEL_PSEUDO_SHUFFLE, pioches: tuple[int, int] = (1, 1)) -> "Duel":
-        """`pioches` : cartes piochées par chaque joueur au début de son tour (0 : il ne pioche pas)."""
+                   flags: int = DUEL_MODE_MR5 | DUEL_PSEUDO_SHUFFLE, pioches: tuple[int, int] = (1, 1),
+                   cartes: Iterable[int] = (), inconnues: frozenset[int] = frozenset()) -> "Duel":
+        """`pioches` : cartes piochées par chaque joueur au début de son tour (0 : il ne pioche pas).
+
+        `cartes` : celles des deux decks, pour citer dans les scripts celles dont le numéro est relié ; `inconnues` :
+        celles à jouer sans données ni script.
+        """
+        self._dernier_duel += 1
+        identifiant = self._dernier_duel
+        self._numeros[identifiant] = _NumerosDuel(self._reecrits(set(cartes) - inconnues), inconnues)
+        try:
+            return self._creer_duel(identifiant, seed, graines, flags, pioches)
+        except BaseException:
+            self.oublier_duel(identifiant)
+            raise
+
+    def oublier_duel(self, identifiant: int):
+        self._numeros.pop(identifiant, None)
+
+    def _creer_duel(self, identifiant: int, seed: int, graines: tuple[int, int, int, int] | None, flags: int,
+                    pioches: tuple[int, int]) -> "Duel":
         options = OCGDuelOptions()
         options.seed[:] = list(graines) if graines else [seed, seed * 3 + 1, seed * 7 + 2, seed * 11 + 3]
         options.flags = flags
         for equipe, pioche in zip((options.team1, options.team2), pioches):
             equipe.startingLP, equipe.startingDrawCount, equipe.drawCountPerTurn = 8000, 0, pioche
+        options.payload1 = options.payload2 = identifiant
         options.cardReader = self._lecteur_cartes
         options.scriptReader = self._lecteur_scripts
         options.logHandler = self._journal
@@ -317,7 +460,7 @@ class Engine:
         statut = self.lib.OCG_CreateDuel(ctypes.byref(pointeur), ctypes.byref(options))
         if statut != 0:
             raise RuntimeError(f"Création du duel impossible (statut {statut}).")
-        duel = Duel(self, pointeur)
+        duel = Duel(self, pointeur, identifiant)
         for script in ("constant.lua", "utility.lua"):
             contenu = self.scripts.lire(script)
             if contenu is None or not self.lib.OCG_LoadScript(pointeur, contenu, len(contenu), script.encode()):
@@ -327,10 +470,11 @@ class Engine:
 
 
 class Duel:
-    def __init__(self, engine: Engine, pointeur: ctypes.c_void_p):
+    def __init__(self, engine: Engine, pointeur: ctypes.c_void_p, identifiant: int):
         self.engine = engine
         self.lib = engine.lib
         self.pointeur = pointeur
+        self.identifiant = identifiant
 
     def ajouter_carte(self, code: int, joueur: int, location: int, sequence: int = 0, position: int = POS_FACEDOWN_DEFENSE):
         info = OCGNewCardInfo(team=joueur, duelist=0, code=code, con=joueur, loc=location, seq=sequence, pos=position)
@@ -387,6 +531,7 @@ class Duel:
         if self.pointeur:
             self.lib.OCG_DestroyDuel(self.pointeur)
             self.pointeur = None
+            self.engine.oublier_duel(self.identifiant)
 
 
 def lire_requete_location(brut: bytes) -> list[tuple[int, int]]:

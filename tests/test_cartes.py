@@ -9,7 +9,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from solver.cartes import DonneesCartes, MiseAJourImpossible, essayer_un_duel  # noqa: E402
+from solver.cartes import Donnees, DonneesCartes, MiseAJourImpossible, essayer_un_duel  # noqa: E402
 from solver.ocg import VENDOR  # noqa: E402
 
 MOTEUR_DISPONIBLE = (VENDOR / "cdb" / "cards.cdb").is_file() and any(VENDOR.glob("libocgcore.*"))
@@ -205,3 +205,106 @@ def test_un_seul_worker_met_a_jour_a_la_fois(tmp_path):
     assert second["statut"] == "en-cours"
     assert appels == [NOUVEAUX]
     assert worker(telechargement_note(appels)).versions() == {"ocgcore": OCGCORE, **NOUVEAUX}
+
+
+# --- Numéros des cartes ------------------------------------------------------------------------------------------------
+
+def donnees_aux_numeros(tmp_path, apparier, derniers=ANCIENS, **options) -> DonneesCartes:
+    vendor = image(tmp_path, ANCIENS)
+    return DonneesCartes(vendor, tmp_path / "maj", derniers_commits=lambda: derniers,
+                         telecharger=telechargement_note([]), essayer=lambda nouvelles, actives: None,
+                         apparier=apparier, **options)
+
+
+def test_les_numeros_suivent_l_application_meme_quand_les_donnees_sont_a_jour(tmp_path):
+    # Une carte prend son vrai numéro côté application sans que Project Ignis ait bougé.
+    donnees = donnees_aux_numeros(tmp_path, lambda actives: {12845564: 101402095}, connus={1: 100000001})
+    assert dict(donnees.actives().numeros) == {1: 100000001}
+
+    assert donnees.mettre_a_jour()["statut"] == "a-jour"
+
+    assert dict(donnees.actives().numeros) == {1: 100000001, 12845564: 101402095}
+
+
+def test_les_numeros_sont_cherches_dans_les_donnees_qui_viennent_d_entrer_en_service(tmp_path):
+    vues = []
+    donnees = donnees_aux_numeros(tmp_path, lambda actives: vues.append(actives.dossier) or {}, derniers=NOUVEAUX, connus={})
+
+    donnees.mettre_a_jour()
+
+    assert vues == [donnees.actives().dossier]
+
+
+def test_un_numero_deja_relie_le_reste_quand_l_application_ne_le_donne_plus(tmp_path):
+    reponses = iter([{12845564: 101402095}, {}])
+    donnees = donnees_aux_numeros(tmp_path, lambda actives: next(reponses), connus={})
+
+    donnees.mettre_a_jour()
+    donnees.mettre_a_jour()
+
+    assert dict(donnees.actives().numeros) == {12845564: 101402095}
+
+
+def test_des_numeros_injoignables_laissent_passer_la_mise_a_jour_des_cartes(tmp_path):
+    def apparier(actives):
+        raise OSError("ygoprodeck.com injoignable")
+
+    donnees = donnees_aux_numeros(tmp_path, apparier, derniers=NOUVEAUX, connus={1: 100000001})
+
+    assert donnees.mettre_a_jour()["statut"] == "mise-a-jour"
+    assert dict(donnees.actives().numeros) == {1: 100000001}
+
+
+# --- Scripts cassés par de nouvelles données -------------------------------------------------------------------------
+
+ASH = 14558127
+
+
+def scripts_avec_un_script_casse(dossier: Path, code: int) -> Path:
+    """CardScripts de l'image, sauf le script de `code`, qui ne se charge plus (fonction du moteur absente)."""
+    dossier.mkdir()
+    for entree in (VENDOR / "scripts").iterdir():
+        (dossier / entree.name).symlink_to(entree)
+    (dossier / f"c{code}.lua").unlink(missing_ok=True)
+    (dossier / f"c{code}.lua").write_text("local s,id=GetID()\nfunction s.initial_effect(c)\n\tDuel.FonctionDUnMoteurPlusRecent(c)\nend\n")
+    return dossier
+
+
+@pytest.mark.skipif(not MOTEUR_DISPONIBLE, reason="Moteur non construit : lancer ./build_core.sh")
+def test_le_duel_d_essai_refuse_des_donnees_qui_cassent_un_script(tmp_path):
+    # Un script écrit pour un moteur plus récent que celui de l'image : la carte deviendrait vide, en silence.
+    def telecharger(commits: dict, dossier: Path):
+        copie_du_vendor(avec_scripts=False)(commits, dossier)
+        (dossier / "scripts").rmdir()
+        scripts_avec_un_script_casse(dossier / "scripts", ASH)
+
+    vendor = image(tmp_path, ANCIENS)
+    donnees = DonneesCartes(vendor, tmp_path / "maj", derniers_commits=lambda: NOUVEAUX, telecharger=telecharger,
+                            essayer=essayer_un_duel, connus={})
+    actives = Donnees(VENDOR)
+    donnees.actives = lambda: actives  # données en service : celles de l'image, scripts complets
+
+    with pytest.raises(MiseAJourImpossible, match=str(ASH)):
+        donnees.mettre_a_jour()
+
+    assert donnees.derniere_erreur()["message"].count(str(ASH)) == 1
+
+
+def test_une_mise_a_jour_reussie_efface_la_derniere_erreur(tmp_path):
+    reponses = iter([OSError("github.com injoignable"), NOUVEAUX])
+
+    def derniers_commits():
+        reponse = next(reponses)
+        if isinstance(reponse, Exception):
+            raise reponse
+        return reponse
+
+    donnees = DonneesCartes(image(tmp_path, ANCIENS), tmp_path / "maj", derniers_commits=derniers_commits,
+                            telecharger=telechargement_note([]), essayer=lambda nouvelles, actives: None, connus={})
+
+    with pytest.raises(MiseAJourImpossible):
+        donnees.mettre_a_jour()
+    assert "injoignable" in donnees.derniere_erreur()["message"] and donnees.derniere_erreur()["date"]
+
+    donnees.mettre_a_jour()
+    assert donnees.derniere_erreur() is None

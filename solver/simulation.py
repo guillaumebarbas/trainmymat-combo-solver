@@ -67,7 +67,7 @@ class Simulation:
 
     def jouer(self, reponses: list[bytes], journal: bool = False) -> Resultat:
         self.parties_jouees += 1
-        duel = self.engine.creer_duel(self.seed)
+        duel = self.engine.creer_duel(self.seed, cartes=(*self.partie.deck, *self.partie.extra, *self.partie.main))
         try:
             return self._jouer(duel, reponses, journal)
         finally:

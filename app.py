@@ -15,7 +15,9 @@ from typing import Annotated
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field, field_validator
 
-from solver.cartes import Donnees, MiseAJourImpossible, donnees_du_service
+from solver import amont
+from solver.cartes import Donnees, MiseAJourImpossible, dernier_commit, donnees_du_service
+from solver.numeros import couverture
 from solver.graphe_simulation import MAX_LIGNES, TITRE_PAR_DEFAUT, DemandeGraphe, LigneSimulee, graphe_des_lignes
 from solver.ocg import Engine
 from solver.service import RequeteInvalide, Requete, generer
@@ -95,6 +97,8 @@ class PartieDTO(BaseModel):
     adversaire: AdversaireDTO | None = None
     # Absent ou 1 : la partie s'arrête au début du tour 2, comme avant l'ajout de ce champ.
     tours: int = Field(1, ge=1, le=MAX_TOURS)
+    # Partie enregistrée avant la correspondance des numéros (`solver/numeros.py`) : ses versions n'ont pas `numeros`.
+    anciensNumeros: bool = False
 
     @field_validator("graine")
     @classmethod
@@ -106,12 +110,18 @@ class PartieDTO(BaseModel):
     def partie(self) -> PartieSimulee:
         adverse = self.adversaire
         adversaire = Adversaire(tuple(adverse.deck), tuple(adverse.extra), tuple(adverse.main)) if adverse else None
-        return PartieSimulee(tuple(self.deck), tuple(self.extra), tuple(self.main), int(self.graine), adversaire, self.tours)
+        return PartieSimulee(tuple(self.deck), tuple(self.extra), tuple(self.main), int(self.graine), adversaire, self.tours,
+                             self.anciensNumeros)
 
 
 class SimulationDTO(PartieDTO):
     choix: list[ChoixDTO] = Field(default_factory=list, max_length=1500)
     evenementsDepuis: int = Field(0, ge=0)
+
+
+class CouvertureDTO(BaseModel):
+    """Numéros des cartes de l'application : son catalogue entier tient sous ce plafond."""
+    codes: list[Code] = Field(..., min_length=1, max_length=40_000)
 
 
 class LigneDTO(BaseModel):
@@ -158,10 +168,12 @@ def versions(donnees: Donnees | None = None) -> dict:
 
     `source` + `service` forment l'offre de code source AGPL affichée par l'application : un fork déployé
     doit faire pointer `SOURCE` vers son propre dépôt. Sans COMBO_SOLVER_VERSION au build, le commit vient de
-    SOURCE_COMMIT, injecté au démarrage par Coolify. Les données de cartes sont celles de Project Ignis à ces commits.
+    SOURCE_COMMIT, injecté au démarrage par Coolify. Les données de cartes sont celles de Project Ignis à ces commits ;
+    `numeros` identifie la correspondance des numéros de cartes, absente des parties jouées sans elle.
     """
     service = os.environ.get("COMBO_SOLVER_VERSION") or os.environ.get("SOURCE_COMMIT") or "dev"
-    return {**DONNEES.versions(donnees), "service": service, "source": SOURCE}
+    return {**DONNEES.versions(donnees), "numeros": (donnees or DONNEES.actives()).version_numeros(),
+            "service": service, "source": SOURCE}
 
 
 def mettre_a_jour_les_cartes() -> dict:
@@ -211,6 +223,35 @@ def mettre_a_jour_cartes(x_solver_token: str = Header(default="")):
     return {**resultat, "versions": versions()}
 
 
+@app.get("/amont")
+def etat_des_depots_d_origine(x_solver_token: str = Header(default="")):
+    """Moteur et données en service face à leurs dépôts d'origine (edo9300, Project Ignis) et au moteur d'EDOPro.
+
+    Lu par l'admin (chaque nuit et à la demande) : dit si le service est désynchronisé et quoi faire.
+    """
+    verifier_jeton(x_solver_token)
+    return amont.etat_amont(versions(), dernier_commit, amont.github, DONNEES.derniere_erreur())
+
+
+@app.post("/cartes/couverture")
+def couverture_des_cartes(requete: CouvertureDTO, x_solver_token: str = Header(default="")):
+    """Cartes de l'application que le moteur relie à un numéro provisoire, ne connaît pas, ou connaît sans script.
+
+    Les deux dernières se jouent sans effet : ce sont les manques de Project Ignis (vérification admin, chaque nuit).
+    """
+    verifier_jeton(x_solver_token)
+    with _verrou:
+        moteur = engine()
+        resultat = couverture(moteur.base, moteur.scripts, requete.codes)
+        erreurs = moteur.erreurs_de_chargement(code for code in requete.codes if moteur.base.existe(code))
+        donnees = donnees_du_moteur()
+    resultat["scriptsEnErreur"] = [{"code": code, "erreur": erreur} for code, erreur in sorted(erreurs.items())]
+    logger.info("Couverture des cartes : %d vérifiées, %d reliées, %d inconnues, %d sans script, %d scripts en erreur",
+                len(set(requete.codes)), len(resultat["reliees"]), len(resultat["inconnues"]), len(resultat["sansScript"]),
+                len(resultat["scriptsEnErreur"]))
+    return {**resultat, "versions": versions(donnees)}
+
+
 @app.post("/generer")
 def generer_graphe(requete: GenerationDTO, x_solver_token: str = Header(default="")):
     verifier_jeton(x_solver_token)
@@ -250,7 +291,10 @@ def etat_simulation(requete: SimulationDTO, x_solver_token: str = Header(default
     # Durée vue par le backend (attente comprise) : elle croît avec le nombre de choix, la partie étant rejouée en entier.
     logger.info("Simulation : %s choix, statut %s, %d ms (attente du moteur %d ms)",
                 resultat["choixAppliques"], resultat["statut"], duree * 1000, attente * 1000)
-    return {**resultat, "versions": versions(donnees)}
+    jouee_avec = versions(donnees)
+    if resultat.pop("anciensNumeros"):
+        del jouee_avec["numeros"]
+    return {**resultat, "versions": jouee_avec}
 
 
 @app.post("/simulation/graphe")

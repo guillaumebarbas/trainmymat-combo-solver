@@ -330,3 +330,84 @@ def test_au_demarrage_le_service_met_ses_cartes_a_jour_si_c_est_active(monkeypat
     monkeypatch.setenv("COMBO_SOLVER_CARTES_AUTO", "1")
     with TestClient(service.app):
         assert appels.wait(5)
+
+
+# --- Numéros des cartes ------------------------------------------------------------------------------------------------
+
+FINALE, FINALE_PROVISOIRE = 12845564, 101402095
+PARTIE_FINALE = {"deck": [FINALE, *[89631139] * 6], "extra": [], "main": [FINALE], "graine": "3"}
+
+
+def simuler_finale(client, **champs) -> dict:
+    reponse = client.post("/simulation/etat", json={**PARTIE_FINALE, **champs}, headers=JETON)
+    assert reponse.status_code == 200
+    return reponse.json()
+
+
+@pytest.mark.skipif(not MOTEUR_DISPONIBLE, reason="Moteur non construit : lancer ./build_core.sh")
+def test_une_carte_recente_se_joue_sous_le_numero_de_l_application(client):
+    corps = simuler_finale(client)
+
+    assert ("activation", FINALE) in {(o["action"], o["code"]) for o in corps["decision"]["options"]}
+    assert corps["cartesInconnues"] == []
+    # La version des numéros est enregistrée avec le combo : elle distingue les parties d'avant la correspondance.
+    assert corps["versions"]["numeros"] == client.get("/version").json()["numeros"]
+
+
+@pytest.mark.skipif(not MOTEUR_DISPONIBLE, reason="Moteur non construit : lancer ./build_core.sh")
+def test_une_partie_d_avant_la_correspondance_se_joue_aux_anciens_numeros(client):
+    corps = simuler_finale(client, anciensNumeros=True)
+
+    assert ("activation", FINALE) not in {(o["action"], o["code"]) for o in corps["decision"]["options"]}
+    assert corps["cartesInconnues"] == [FINALE]
+    assert "numeros" not in corps["versions"]
+
+
+@pytest.mark.skipif(not MOTEUR_DISPONIBLE, reason="Moteur non construit : lancer ./build_core.sh")
+def test_une_partie_d_avant_est_reconnue_a_ses_choix(client):
+    avant = simuler_finale(client, anciensNumeros=True)
+    choix = [{"indices": [0], "empreinte": avant["decision"]["empreinte"]}]
+
+    corps = simuler_finale(client, choix=choix)
+
+    assert corps["statut"] != "divergent" and corps["choixAppliques"] == 1
+    assert "numeros" not in corps["versions"]
+
+
+def test_la_couverture_des_cartes_exige_le_jeton(client):
+    assert client.post("/cartes/couverture", json={"codes": [FINALE]}, headers={"X-Solver-Token": "faux"}).status_code == 401
+
+
+@pytest.mark.parametrize("codes", [[], [0], [-1], [1 << 32], list(range(1, 40_002))])
+def test_la_couverture_des_cartes_borne_ses_entrees(client, codes):
+    assert client.post("/cartes/couverture", json={"codes": codes}, headers=JETON).status_code == 422
+
+
+@pytest.mark.skipif(not MOTEUR_DISPONIBLE, reason="Moteur non construit : lancer ./build_core.sh")
+def test_la_couverture_des_cartes_dit_ce_que_le_moteur_relie_et_ce_qui_lui_manque(client):
+    reponse = client.post("/cartes/couverture", json={"codes": [FINALE, STRATOS, 4_000_000_000]}, headers=JETON)
+
+    assert reponse.status_code == 200
+    corps = reponse.json()
+    assert corps["reliees"] == [{"code": FINALE, "moteur": FINALE_PROVISOIRE}]
+    assert corps["inconnues"] == [4_000_000_000]
+    assert corps["sansScript"] == [] and corps["scriptsEnErreur"] == []
+    assert corps["versions"]["numeros"] == client.get("/version").json()["numeros"]
+
+
+def test_l_etat_des_depots_d_origine_exige_le_jeton(client):
+    assert client.get("/amont", headers={"X-Solver-Token": "faux"}).status_code == 401
+
+
+def test_l_etat_des_depots_d_origine_compare_les_versions_en_service(client, monkeypatch):
+    en_service = service.versions()
+    monkeypatch.setattr(service, "dernier_commit", lambda depot: en_service["ocgcore"] if "ygopro-core" in depot
+                        else en_service["scripts"] if "CardScripts" in depot else en_service["cartes"]
+                        if "BabelCDB" in depot else en_service["chaines"])
+    monkeypatch.setattr(service.amont, "github", lambda chemin: [] if chemin.endswith("per_page=30") else {})
+
+    corps = client.get("/amont", headers=JETON).json()
+
+    assert [c["cle"] for c in corps["composants"]] == ["ocgcore", "scripts", "cartes", "chaines"]
+    assert {c["statut"] for c in corps["composants"]} == {"a-jour"}
+    assert corps["moteurEdopro"]["statut"] == "inconnu"

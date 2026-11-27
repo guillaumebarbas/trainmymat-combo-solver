@@ -94,7 +94,7 @@ def generer(engine: Engine, requete: Requete) -> dict:
     sans_donnees = sorted({c for c in (*requete.deck, *requete.extra) if not engine.base.existe(c)})
     sans_script = sorted({
         c for c in (*requete.deck, *requete.extra)
-        if engine.base.existe(c) and not engine.base.type(c) & TYPE_NORMAL and engine.scripts.lire(f"c{c}.lua") is None
+        if engine.base.existe(c) and not engine.base.type(c) & TYPE_NORMAL and engine.scripts.lire(f"c{engine.base.code_script(c)}.lua") is None
     })
     return {
         "graphe": constructeur.graphe(requete.titre),

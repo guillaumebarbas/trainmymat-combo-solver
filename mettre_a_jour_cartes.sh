@@ -1,17 +1,25 @@
 #!/usr/bin/env bash
 # Met à jour les données de cartes du moteur vers les derniers commits de Project Ignis : scripts d'effets
-# (CardScripts), base des cartes (BabelCDB) et textes (strings.conf de Distribution). Réécrit les épingles de
-# build_core.sh et les commits cités par NOTICE.md, reconstruit vendor/ et relance les tests. Le moteur ocgcore reste
-# épinglé : le changer demande une revue à part.
+# (CardScripts), base des cartes (BabelCDB) et textes (strings.conf de Distribution). Avec --moteur, avance aussi le
+# moteur de règles (edo9300/ygopro-core), quand l'admin le dit en retard. Réécrit les épingles de build_core.sh et les
+# commits cités par NOTICE.md, reconstruit vendor/, complète solver/numeros_connus.json et relance les tests.
+# Dépôts d'origine et démarche : AGENTS.md, « Dépôts d'origine ».
 #
-# Usage : ./mettre_a_jour_cartes.sh [--sans-tests]
+# Usage : ./mettre_a_jour_cartes.sh [--moteur] [--sans-tests]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 BUILD="$ROOT/build_core.sh"
 NOTICE="$ROOT/NOTICE.md"
 TESTS=1
-[ "${1:-}" = "--sans-tests" ] && TESTS=0
+MOTEUR=0
+for option in "$@"; do
+  case "$option" in
+    --sans-tests) TESTS=0 ;;
+    --moteur) MOTEUR=1 ;;
+    *) echo "Option inconnue : $option (--moteur, --sans-tests)" >&2; exit 2 ;;
+  esac
+done
 CHANGE=0
 
 # Dernier commit de la branche par défaut d'un dépôt public.
@@ -53,6 +61,9 @@ mettre_a_jour() {
   CHANGE=1
 }
 
+if [ "$MOTEUR" = 1 ]; then
+  mettre_a_jour OCGCORE_COMMIT https://github.com/edo9300/ygopro-core.git
+fi
 mettre_a_jour SCRIPTS_COMMIT https://github.com/ProjectIgnis/CardScripts.git
 mettre_a_jour CDB_COMMIT https://github.com/ProjectIgnis/BabelCDB.git
 mettre_a_jour DISTRIBUTION_COMMIT https://github.com/ProjectIgnis/Distribution.git
@@ -63,6 +74,10 @@ if [ "$CHANGE" = 0 ]; then
 fi
 
 "$BUILD"
+
+if [ -x "$ROOT/.venv/bin/python" ]; then
+  (cd "$ROOT" && .venv/bin/python -m solver.numeros)
+fi
 
 if [ "$TESTS" = 1 ]; then
   if [ -x "$ROOT/.venv/bin/python" ]; then
@@ -77,7 +92,8 @@ cat <<'SUITE'
 Données de cartes de l'image à jour en local. La prod n'en a pas besoin pour suivre Project Ignis
 (COMBO_SOLVER_CARTES_AUTO=1 : mise à jour au démarrage et chaque nuit) ; ces épingles sont le point de départ
 d'un conteneur neuf et les données des tests. Pour les publier :
-  1. committer build_core.sh et NOTICE.md ;
+  1. committer build_core.sh, NOTICE.md et solver/numeros_connus.json (avec --moteur : le moteur change, les combos
+     enregistrés seront revérifiés par le backend après le déploiement) ;
   2. pousser le dépôt public trainmymat-combo-solver (offre de source AGPL, voir AGENTS.md) ;
   3. redéployer l'application combo-solver dans Coolify.
 SUITE

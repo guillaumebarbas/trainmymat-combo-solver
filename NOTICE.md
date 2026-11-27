@@ -18,13 +18,14 @@ approuvé par Konami. Les noms, textes et illustrations des cartes appartiennent
 
 | Composant | Rôle | Licence | Version épinglée (`build_core.sh`) |
 |---|---|---|---|
-| [edo9300/ygopro-core](https://github.com/edo9300/ygopro-core) (ocgcore) | moteur de règles | AGPL-3.0-or-later | `38d04c9feb1a26617407091380634c87262fe3f8` |
+| [edo9300/ygopro-core](https://github.com/edo9300/ygopro-core) (ocgcore) | moteur de règles | AGPL-3.0-or-later | `e7f3e9b461c09c1aca63a291883bb33ac21d6f58` |
 | Lua (sous-module d'ocgcore) | interpréteur des scripts | MIT | celui du commit d'ocgcore |
-| [ProjectIgnis/CardScripts](https://github.com/ProjectIgnis/CardScripts) | script Lua de chaque carte | AGPL-3.0 | `37f270dc813a12d123707ae255f2bda7922999c4` |
-| [ProjectIgnis/BabelCDB](https://github.com/ProjectIgnis/BabelCDB) | caractéristiques et textes des cartes | aucune licence déclarée | `fdf92aea31033cd6c44afa89987c5e00665205e2` |
+| [ProjectIgnis/CardScripts](https://github.com/ProjectIgnis/CardScripts) | script Lua de chaque carte | AGPL-3.0 | `b2c46c68531305f7f7fab761787cf3f48417fed4` |
+| [ProjectIgnis/BabelCDB](https://github.com/ProjectIgnis/BabelCDB) | caractéristiques et textes des cartes | aucune licence déclarée | `a481fc0ce7c190abd1614d1aee5050920c16ef58` |
 | [ProjectIgnis/Distribution](https://github.com/ProjectIgnis/Distribution) (`config/strings.conf`) | textes système (invites, zones, Attributs, Types) | voir le dépôt | `54a6e2395c532648ff762540e9615319fac4f51b` |
 
-Aucun de ces composants n'est modifié : ils sont récupérés tels quels. L'image Docker embarque les commits
+Aucun de ces composants n'est modifié : ils sont récupérés tels quels. À la lecture d'un script, le service remplace
+seulement le numéro provisoire d'une carte par son vrai numéro, en mémoire (`solver/numeros.py`). L'image Docker embarque les commits
 ci-dessus ; quand la mise à jour automatique est active (`COMBO_SOLVER_CARTES_AUTO=1`), CardScripts, BabelCDB et
 `strings.conf` sont ensuite repris aux derniers commits publics de Project Ignis, et `GET /version` donne ceux
 en service.

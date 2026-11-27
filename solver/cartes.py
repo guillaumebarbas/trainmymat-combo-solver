@@ -3,13 +3,15 @@
 L'image embarque les données épinglées par `build_core.sh` (`vendor/`). Une mise à jour compare leurs commits aux
 derniers de CardScripts, BabelCDB et Distribution (`strings.conf`) ; s'ils ont bougé, elle télécharge les nouvelles
 données dans un dossier à part, les essaie sur un duel, puis les met en service d'un bloc. ocgcore reste celui de
-l'image.
+l'image. Les numéros des cartes (`numeros.py`) sont ensuite repris, que les données aient changé ou non.
 """
 
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -17,14 +19,20 @@ import subprocess
 import urllib.request
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
+from solver.numeros import apparier, cartes_recentes_ygoprodeck, ecrire_numeros, numeros_connus
 from solver.ocg import VENDOR, CardDatabase, Engine, ScriptLibrary, SystemStrings, chemins_cdb
 from solver.simulateur import PartieSimulee, simuler
 
+logger = logging.getLogger("combo-solver")
+
 CLES_DONNEES = ("scripts", "cartes", "chaines")
 ACTUEL = "actuel"  # lien vers le dossier des données en service
+DERNIERE_ERREUR = "derniere-erreur.json"  # dernière mise à jour refusée, effacée à la suivante qui aboutit
+NUMEROS = "numeros.json"  # numéros repris depuis le démarrage de ce dossier, en plus de ceux du code
 # Dossier d'un jeu de données : début des trois commits, `.tmp` pendant le téléchargement.
 NOM_DONNEES = re.compile(r"[0-9a-f]{12}-[0-9a-f]{12}-[0-9a-f]{12}(\.tmp)?")
 
@@ -38,14 +46,21 @@ class Donnees:
     """Un jeu de données du moteur : `scripts/`, `cdb/`, `strings.conf` et `versions.json` dans un même dossier."""
 
     dossier: Path
+    # (numéro de l'application, numéro du moteur), triés : deux jeux de numéros égaux donnent des données égales.
+    numeros: tuple[tuple[int, int], ...] = ()
 
     def versions(self) -> dict[str, str]:
         fichier = self.dossier / "versions.json"
         return json.loads(fichier.read_text()) if fichier.is_file() else {}
 
     def moteur(self) -> Engine:
-        return Engine(CardDatabase(chemins_cdb(self.dossier / "cdb")), ScriptLibrary(self.dossier / "scripts"),
-                      SystemStrings(self.dossier / "strings.conf"))
+        return Engine(self.base(), ScriptLibrary(self.dossier / "scripts"), SystemStrings(self.dossier / "strings.conf"))
+
+    def base(self) -> CardDatabase:
+        return CardDatabase(chemins_cdb(self.dossier / "cdb"), dict(self.numeros))
+
+    def version_numeros(self) -> str:
+        return hashlib.sha1(json.dumps(self.numeros).encode()).hexdigest()[:12]
 
 
 # Duel d'essai : cartes présentes depuis des années, dont les actions demandent la base (Invocation Normale), les
@@ -58,12 +73,30 @@ ACTIONS_ESSAI = {("invocation-normale", STRATOS), ("activation", POLYMERIZATION)
 
 
 def essayer_un_duel(nouvelles: Donnees, actives: Donnees):
-    """Lève une erreur si les nouvelles données ne permettent pas de jouer le premier coup du duel d'essai."""
-    etat = simuler(nouvelles.moteur(), PARTIE_ESSAI, [])
+    """Lève une erreur si les nouvelles données ne jouent pas le premier coup du duel d'essai, ou cassent un script.
+
+    Un script qui se chargeait et ne se charge plus est le plus souvent écrit pour un moteur plus récent que celui de
+    l'image : la carte serait jouée vide, sans erreur visible. Une carte nouvelle en erreur n'empêche rien (la
+    couverture admin la signale).
+    """
+    moteur = nouvelles.moteur()
+    etat = simuler(moteur, PARTIE_ESSAI, [])
     options = {(option["action"], option["code"]) for option in (etat.get("decision") or {}).get("options", [])}
     if etat.get("statut") != "decision" or not ACTIONS_ESSAI <= options:
         raise RuntimeError(f"Duel d'essai raté (statut {etat.get('statut')}, erreur {etat.get('erreur')}) : "
                            "Invocation Normale ou activation de Polymerization absente.")
+    # Des données en service illisibles n'ont rien à comparer : la mise à jour peut les réparer.
+    cassees = scripts_casses(moteur, actives.moteur()) if (actives.dossier / "cdb" / "cards.cdb").is_file() else []
+    if cassees:
+        raise RuntimeError(f"{len(cassees)} script(s) ne se chargent plus avec ces données, dont {cassees[:5]} : "
+                           "scripts écrits pour un moteur plus récent que celui de l'image ?")
+
+
+def scripts_casses(nouveau: Engine, actuel: Engine) -> list[int]:
+    """Cartes que les données en service chargent sans erreur et que les nouvelles ne chargent plus."""
+    codes = [code for code, _, _ in nouveau.base.cartes() if actuel.base.existe(code)]
+    avant = actuel.erreurs_de_chargement(codes)
+    return sorted(code for code in nouveau.erreurs_de_chargement(codes) if code not in avant)
 
 
 DEPOTS = {
@@ -78,13 +111,15 @@ ENV_GIT = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
 
 def derniers_commits_project_ignis() -> dict[str, str]:
     """Dernier commit de la branche par défaut de chaque dépôt, comme `mettre_a_jour_cartes.sh`."""
-    commits = {}
-    for cle, depot in DEPOTS.items():
-        sortie = _git(["ls-remote", depot, "HEAD"], timeout=60).split()
-        if not sortie or not re.fullmatch(r"[0-9a-f]{40}", sortie[0]):
-            raise RuntimeError(f"Dernier commit de {depot} illisible.")
-        commits[cle] = sortie[0]
-    return commits
+    return {cle: dernier_commit(depot) for cle, depot in DEPOTS.items()}
+
+
+def dernier_commit(depot: str) -> str:
+    """Dernier commit de la branche par défaut d'un dépôt public (`git ls-remote`, sans quota)."""
+    sortie = _git(["ls-remote", depot, "HEAD"], timeout=60).split()
+    if not sortie or not re.fullmatch(r"[0-9a-f]{40}", sortie[0]):
+        raise RuntimeError(f"Dernier commit de {depot} illisible.")
+    return sortie[0]
 
 
 def telecharger_project_ignis(commits: dict[str, str], dossier: Path):
@@ -112,11 +147,15 @@ def _git(arguments: list[str], timeout: int) -> str:
         raise RuntimeError(f"git {arguments[0]} a échoué : {erreur.stderr.strip()[-200:]}") from erreur
 
 
+def numeros_de_ygoprodeck(actives: Donnees) -> dict[int, int]:
+    return apparier(actives.base(), cartes_recentes_ygoprodeck())
+
+
 def donnees_du_service() -> DonneesCartes:
     """Données de l'image (`vendor/`), mises à jour dans COMBO_SOLVER_CARTES_DOSSIER (par défaut `vendor/maj`)."""
     racine = Path(os.environ.get("COMBO_SOLVER_CARTES_DOSSIER") or VENDOR / "maj")
     return DonneesCartes(VENDOR, racine, derniers_commits=derniers_commits_project_ignis,
-                         telecharger=telecharger_project_ignis, essayer=essayer_un_duel)
+                         telecharger=telecharger_project_ignis, essayer=essayer_un_duel, apparier=numeros_de_ygoprodeck)
 
 
 class DonneesCartes:
@@ -124,12 +163,20 @@ class DonneesCartes:
 
     def __init__(self, image: Path, racine: Path, *, derniers_commits: Callable[[], dict[str, str]],
                  telecharger: Callable[[dict[str, str], Path], None],
-                 essayer: Callable[[Donnees, Donnees], None]):
-        self.image = Donnees(image)
+                 essayer: Callable[[Donnees, Donnees], None],
+                 apparier: Callable[[Donnees], dict[int, int]] = lambda actives: {},
+                 connus: dict[int, int] | None = None):
+        self._image = image
         self.racine = racine
+        self._connus = numeros_connus() if connus is None else connus
         self._derniers_commits = derniers_commits
         self._telecharger = telecharger
         self._essayer = essayer
+        self._apparier = apparier
+
+    @property
+    def image(self) -> Donnees:
+        return Donnees(self._image, self._numeros())
 
     def actives(self) -> Donnees:
         """Données en service : la dernière mise à jour réussie, sinon celles de l'image."""
@@ -137,8 +184,11 @@ class DonneesCartes:
         if lien.is_symlink():
             dossier = lien.resolve()
             if (dossier / "versions.json").is_file():
-                return Donnees(dossier)
+                return Donnees(dossier, self._numeros())
         return self.image
+
+    def _numeros(self) -> tuple[tuple[int, int], ...]:
+        return tuple(sorted({**self._connus, **numeros_connus(self.racine / NUMEROS)}.items()))
 
     def versions(self, donnees: Donnees | None = None) -> dict[str, str]:
         """Commits du moteur (image) et des données en service."""
@@ -157,7 +207,40 @@ class DonneesCartes:
                 fcntl.flock(verrou, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 return {"statut": "en-cours"}
-            return self._mettre_a_jour(verrou_moteur or nullcontext())
+            try:
+                resultat = self._mettre_a_jour(verrou_moteur or nullcontext())
+            except MiseAJourImpossible as erreur:
+                self._noter_erreur(str(erreur))
+                raise
+            (self.racine / DERNIERE_ERREUR).unlink(missing_ok=True)
+            self._actualiser_numeros()
+            return resultat
+
+    def derniere_erreur(self) -> dict | None:
+        """`{date, message}` de la dernière mise à jour refusée, tant qu'aucune n'a abouti depuis."""
+        fichier = self.racine / DERNIERE_ERREUR
+        try:
+            return json.loads(fichier.read_text()) if fichier.is_file() else None
+        except ValueError:
+            return None
+
+    def _noter_erreur(self, message: str):
+        provisoire = self.racine / f"{DERNIERE_ERREUR}.tmp"
+        provisoire.write_text(json.dumps({"date": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                                          "message": message}))
+        provisoire.replace(self.racine / DERNIERE_ERREUR)
+
+    def _actualiser_numeros(self):
+        """Ajoute les numéros que l'application connaît avant Project Ignis ; un échec garde ceux en service."""
+        try:
+            trouves = self._apparier(self.actives())
+            numeros = dict(self._numeros())
+            nouveaux = {code: moteur for code, moteur in trouves.items() if numeros.get(code) != moteur}
+            if nouveaux:
+                ecrire_numeros(self.racine / NUMEROS, {**numeros_connus(self.racine / NUMEROS), **nouveaux})
+                logger.info("Numéros des cartes : %d cartes reliées de plus", len(nouveaux))
+        except Exception as erreur:
+            logger.warning("Numéros des cartes : reprise impossible, numéros gardés (%s)", type(erreur).__name__)
 
     def _mettre_a_jour(self, verrou_moteur: AbstractContextManager) -> dict:
         actives = self.actives()

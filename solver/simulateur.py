@@ -84,6 +84,14 @@ class PartieSimulee:
     graine: int
     adversaire: Adversaire | None = None
     tours: int = 1  # tours joués : le début du tour `tours + 1` termine la simulation
+    # Partie enregistrée avant la correspondance des numéros : ses cartes reliées s'y jouent sans données ni effet.
+    anciens_numeros: bool = False
+
+    @property
+    def cartes(self) -> set[int]:
+        """Codes des cartes des deux camps, une fois chacun (la main de départ fait partie du deck)."""
+        adversaire = self.adversaire or Adversaire()
+        return {*self.deck, *self.extra, *adversaire.deck, *adversaire.extra}
 
     @property
     def avec_adversaire(self) -> bool:
@@ -225,11 +233,40 @@ def simuler(engine: Engine, partie: PartieSimulee, choix: list[Choix], evenement
 
     `choix` répond dans l'ordre aux décisions exposées, celles du joueur 0 comme celles de l'adversaire.
     `evenements_depuis` ne garde que les événements survenus après ce nombre de choix (journal incrémental).
+    `cartesInconnues` liste les cartes sans effet dans cette partie, `anciensNumeros` dit si elle se joue comme avant
+    la correspondance des numéros (`numeros.py`).
     """
-    with _duel(engine, partie) as duel:
-        resultat = _Rejeu(engine, duel, choix, partie.avec_adversaire, partie.tours).jouer()
+    def jouer(partie: PartieSimulee) -> dict:
+        with _duel(engine, partie) as duel:
+            return _Rejeu(engine, duel, choix, partie.avec_adversaire, partie.tours).jouer()
+
+    resultat, partie = _aux_numeros_de_la_partie(engine, partie, jouer, lambda resultat: resultat)
     resultat["evenements"] = [e for e in resultat["evenements"] if e["apresChoix"] >= evenements_depuis]
+    resultat["anciensNumeros"] = partie.anciens_numeros
+    resultat["cartesInconnues"] = sorted(code for code in partie.cartes
+                                         if code in _inconnues(engine, partie) or not engine.base.existe(code))
     return resultat
+
+
+def _aux_numeros_de_la_partie[T](engine: Engine, partie: PartieSimulee, jouer: Callable[[PartieSimulee], T],
+                                 bilan: Callable[[T], dict]) -> tuple[T, PartieSimulee]:
+    """Joue la partie ; si elle diverge, la rejoue avec les anciens numéros, ceux d'un combo enregistré avant eux.
+
+    Renvoie ce qui a été joué et la partie qui l'a joué. Une partie qui diverge des deux façons garde la première.
+    """
+    joue = jouer(partie)
+    if bilan(joue)["statut"] != "divergent" or partie.anciens_numeros:
+        return joue, partie
+    ancienne = replace(partie, anciens_numeros=True)
+    if not _inconnues(engine, ancienne):
+        return joue, partie
+    rejoue = jouer(ancienne)
+    return (joue, partie) if bilan(rejoue)["statut"] == "divergent" else (rejoue, ancienne)
+
+
+def _inconnues(engine: Engine, partie: PartieSimulee) -> frozenset[int]:
+    """Cartes à jouer sans effet : aucune, sauf dans une partie aux anciens numéros."""
+    return frozenset(partie.cartes & engine.base.numeros.keys()) if partie.anciens_numeros else frozenset()
 
 
 @dataclass
@@ -243,11 +280,15 @@ class Journal:
 
 def journaliser(engine: Engine, partie: PartieSimulee, choix: list[Choix], joueur: int = 0) -> Journal:
     """Rejoue `choix` comme `simuler` en gardant les messages du moteur et le marqueur de chaque choix."""
-    with _duel(engine, partie) as duel:
-        rejeu = _Rejeu(engine, duel, choix, partie.avec_adversaire, partie.tours, journal=True)
-        resultat = rejeu.jouer()
-        plateau_final = {location: duel.cartes(joueur, location) for location in Simulation.LOCATIONS_PLATEAU}
-    return Journal(resultat, rejeu.journal, rejeu.reponses, plateau_final)
+    def jouer(partie: PartieSimulee) -> Journal:
+        with _duel(engine, partie) as duel:
+            rejeu = _Rejeu(engine, duel, choix, partie.avec_adversaire, partie.tours, journal=True)
+            resultat = rejeu.jouer()
+            plateau_final = {location: duel.cartes(joueur, location) for location in Simulation.LOCATIONS_PLATEAU}
+        return Journal(resultat, rejeu.journal, rejeu.reponses, plateau_final)
+
+    journal, _ = _aux_numeros_de_la_partie(engine, partie, jouer, lambda journal: journal.resultat)
+    return journal
 
 
 @contextmanager
@@ -256,7 +297,8 @@ def _duel(engine: Engine, partie: PartieSimulee) -> Iterator[Duel]:
     deck, graines = preparer(partie)
     # Sans adversaire, le joueur 1 n'a pas de deck : s'il piochait à son tour, il perdrait aussitôt (deck vide).
     pioches = (1, 1) if partie.avec_adversaire or partie.tours == 1 else (1, 0)
-    duel = engine.creer_duel(graines=graines, flags=DUEL_MODE_MR5, pioches=pioches)
+    duel = engine.creer_duel(graines=graines, flags=DUEL_MODE_MR5, pioches=pioches, cartes=partie.cartes,
+                             inconnues=_inconnues(engine, partie))
     try:
         _installer(duel, 0, deck, partie.extra, partie.main)
         if partie.avec_adversaire:
