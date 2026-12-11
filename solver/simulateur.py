@@ -5,6 +5,10 @@ graine et des choix déjà faits (≈ 10 ms pour un combo complet, mesuré sur l
 adversaire, le joueur 1 n'a aucune carte et passe toujours. Avec un adversaire (deck, Extra Deck, main
 de départ), ses décisions sont exposées comme celles du joueur 0 et répondues dans la même liste de choix.
 La partie dure `tours` tours (1 par défaut) : le début du tour suivant la termine.
+
+Mode Endboard : un `terrain` pose avant le début du duel les cartes du joueur 1 (son endboard : monstres, magies et
+pièges, cimetière, bannies), comme les puzzles d'EDOPro (API `Debug`). Le joueur 0 commence : il pioche et peut attaquer
+dès ce premier tour, comme s'il jouait second. `terrain_en_fin_de_tour` lit l'endboard d'une ligne enregistrée.
 """
 
 from __future__ import annotations
@@ -19,11 +23,12 @@ from dataclasses import dataclass, replace
 
 from . import messages as M
 from .ocg import (
-    DUEL_MODE_MR5, DUEL_STATUS_END, LOCATION_DECK, LOCATION_EXTRA, LOCATION_GRAVE, LOCATION_HAND, LOCATION_MZONE,
+    DUEL_1ST_TURN_DRAW, DUEL_ATTACK_FIRST_TURN, DUEL_MODE_MR5, DUEL_STATUS_END, LOCATION_DECK, LOCATION_EXTRA, LOCATION_GRAVE, LOCATION_HAND, LOCATION_MZONE,
     LOCATION_OVERLAY, LOCATION_REMOVED, LOCATION_SZONE, POS_FACEDOWN_ATTACK, POS_FACEDOWN_DEFENSE,
     POS_FACEUP_ATTACK, POS_FACEUP_DEFENSE, QUERY_ATTACK,
     QUERY_CODE, QUERY_COUNTERS, QUERY_DEFENSE, QUERY_LEVEL, QUERY_LINK, QUERY_OVERLAY_CARD, QUERY_OWNER,
-    QUERY_POSITION, QUERY_RANK, Duel, Engine,
+    QUERY_POSITION, QUERY_RANK, TYPE_FUSION, TYPE_LINK, TYPE_MONSTER, TYPE_RITUAL, TYPE_SYNCHRO, TYPE_XYZ, Duel, Engine,
+    ErreurScript,
 )
 from .simulation import Simulation, marqueur, reponse_automatique
 
@@ -68,6 +73,63 @@ class PartieInvalide(ValueError):
     """Partie impossible à mettre en place (main absente du deck, etc.)."""
 
 
+class LigneNonRejouee(ValueError):
+    """Ligne enregistrée qui ne se rejoue plus jusqu'à son terrain (choix refusé, empreinte divergente…)."""
+
+
+# Endboard : bornes du terrain posé, et main de départ du joueur qui joue contre lui (il pioche ensuite).
+MAX_MATERIAUX = 20
+MAX_COMPTEURS = 10
+MAX_PILE_TERRAIN = 75
+MAIN_FACE_A_UN_TERRAIN = 5
+ZONES_INVOCATION = {"main": LOCATION_HAND, "deck": LOCATION_DECK, "cimetiere": LOCATION_GRAVE, "bannis": LOCATION_REMOVED,
+                    "extra": LOCATION_EXTRA}
+# Type d'invocation donné à un monstre posé sans le sien (terrain placé à la main) : celui de son type de carte.
+SUMMON_TYPE_NORMAL, SUMMON_TYPE_FUSION, SUMMON_TYPE_RITUAL = 0x10000000, 0x43000000, 0x45000000
+SUMMON_TYPE_SYNCHRO, SUMMON_TYPE_XYZ, SUMMON_TYPE_LINK = 0x46000000, 0x49000000, 0x4C000000
+INVOCATIONS_PAR_TYPE = ((TYPE_LINK, SUMMON_TYPE_LINK, LOCATION_EXTRA), (TYPE_XYZ, SUMMON_TYPE_XYZ, LOCATION_EXTRA),
+                        (TYPE_SYNCHRO, SUMMON_TYPE_SYNCHRO, LOCATION_EXTRA), (TYPE_FUSION, SUMMON_TYPE_FUSION, LOCATION_EXTRA),
+                        (TYPE_RITUAL, SUMMON_TYPE_RITUAL, LOCATION_HAND))
+
+
+@dataclass(frozen=True)
+class CarteTerrain:
+    """Carte posée sur le terrain de l'endboard : monstre (rangs 0-6) ou magie-piège (rangs 0-5, 5 = Terrain)."""
+    code: int
+    sequence: int = 0
+    position: int = POS_FACEUP_ATTACK  # position du moteur
+    invocation: int | None = None  # type d'invocation (SUMMON_TYPE_*) ; None : déduit du type de la carte
+    depuis: int | None = None  # zone d'où elle a été invoquée (LOCATION_*)
+    # Statut STATUS_PROC_COMPLETE du moteur : invoquée correctement, elle peut revenir du cimetière ou des bannies. Seuls
+    # les monstres qui doivent d'abord être invoqués correctement le portent (Extra Deck…), pas une Invocation Normale.
+    correcte: bool = True
+    materiaux: tuple[int, ...] = ()
+    compteurs: tuple[tuple[int, int], ...] = ()  # (type, nombre)
+    equipe: int | None = None  # rang du monstre équipé (magie-piège)
+    cibles: tuple[int, ...] = ()  # rangs des monstres qu'elle cible durablement
+
+
+@dataclass(frozen=True)
+class Terrain:
+    """Endboard du joueur 1, posé avant le début du duel ; sa main et ses decks restent ceux de `Adversaire`."""
+    lp: int = 8000
+    monstres: tuple[CarteTerrain, ...] = ()
+    magies_pieges: tuple[CarteTerrain, ...] = ()
+    cimetiere: tuple[int, ...] = ()
+    bannis: tuple[tuple[int, bool], ...] = ()  # (code, recto)
+    extra_recto: tuple[int, ...] = ()  # Pendules face recto dans l'Extra Deck
+
+    @property
+    def cartes(self) -> set[int]:
+        posees = [*self.monstres, *self.magies_pieges]
+        return {*(c.code for c in posees), *(m for c in posees for m in c.materiaux), *self.cimetiere,
+                *(code for code, _ in self.bannis), *self.extra_recto}
+
+    @property
+    def vide(self) -> bool:
+        return not (self.monstres or self.magies_pieges or self.cimetiere or self.bannis or self.extra_recto)
+
+
 @dataclass(frozen=True)
 class Adversaire:
     """Cartes du joueur 1 : Main Deck (main de départ comprise), Extra Deck et main de départ."""
@@ -86,18 +148,23 @@ class PartieSimulee:
     tours: int = 1  # tours joués : le début du tour `tours + 1` termine la simulation
     # Partie enregistrée avant la correspondance des numéros : ses cartes reliées s'y jouent sans données ni effet.
     anciens_numeros: bool = False
+    terrain: Terrain | None = None  # endboard du joueur 1, posé avant le début du duel
 
     @property
     def cartes(self) -> set[int]:
         """Codes des cartes des deux camps, une fois chacun (la main de départ fait partie du deck)."""
         adversaire = self.adversaire or Adversaire()
-        return {*self.deck, *self.extra, *adversaire.deck, *adversaire.extra}
+        return {*self.deck, *self.extra, *adversaire.deck, *adversaire.extra, *(self.terrain.cartes if self.terrain else ())}
+
+    @property
+    def avec_terrain(self) -> bool:
+        return self.terrain is not None and not self.terrain.vide
 
     @property
     def avec_adversaire(self) -> bool:
         """Un adversaire sans aucune carte équivaut à son absence : le joueur 1 passe toujours."""
         adversaire = self.adversaire
-        return adversaire is not None and bool(adversaire.deck or adversaire.extra or adversaire.main)
+        return self.avec_terrain or (adversaire is not None and bool(adversaire.deck or adversaire.extra or adversaire.main))
 
 
 @dataclass(frozen=True)
@@ -185,6 +252,33 @@ def valider(partie: PartieSimulee):
     if partie.adversaire:
         _verifier_main(partie.adversaire.main, partie.adversaire.deck,
                        "Cartes de la main adverse absentes du deck adverse")
+    if partie.avec_terrain:
+        if len(partie.main) > MAIN_FACE_A_UN_TERRAIN:
+            raise PartieInvalide(f"Face à un endboard, la main de départ compte au plus {MAIN_FACE_A_UN_TERRAIN} cartes.")
+        _verifier_terrain(partie.terrain)
+
+
+def _verifier_terrain(terrain: Terrain):
+    """Endboard posable : une carte par zone, zones existantes, liens vers des monstres posés, piles bornées."""
+    if not 1 <= terrain.lp <= 999_999:
+        raise PartieInvalide("Les LP de l'endboard doivent être compris entre 1 et 999999.")
+    for cartes, rangs, nom in ((terrain.monstres, 7, "monstre"), (terrain.magies_pieges, 6, "magie-piège")):
+        sequences = [carte.sequence for carte in cartes]
+        if any(not 0 <= sequence < rangs for sequence in sequences) or len(set(sequences)) != len(sequences):
+            raise PartieInvalide(f"Zone de {nom} invalide ou occupée deux fois dans l'endboard.")
+    monstres = {carte.sequence for carte in terrain.monstres}
+    for carte in (*terrain.monstres, *terrain.magies_pieges):
+        if len(carte.materiaux) > MAX_MATERIAUX or len(carte.compteurs) > MAX_COMPTEURS:
+            raise PartieInvalide("Trop de matériels ou de compteurs sur une carte de l'endboard.")
+        if any(not 0 < type_ <= 0xFFFF or not 0 < nombre <= 999 for type_, nombre in carte.compteurs):
+            raise PartieInvalide("Compteur invalide dans l'endboard.")
+        liens = [*carte.cibles, *([] if carte.equipe is None else [carte.equipe])]
+        if any(sequence not in monstres for sequence in liens):
+            raise PartieInvalide("Une carte de l'endboard est liée à une zone de monstre vide.")
+    if any(carte.materiaux for carte in terrain.magies_pieges):
+        raise PartieInvalide("Seul un monstre porte des matériels.")
+    if any(len(pile) > MAX_PILE_TERRAIN for pile in (terrain.cimetiere, terrain.bannis, terrain.extra_recto)):
+        raise PartieInvalide(f"Une pile de l'endboard compte plus de {MAX_PILE_TERRAIN} cartes.")
 
 
 def _verifier_main(main: tuple[int, ...], deck: tuple[int, ...], motif: str):
@@ -297,13 +391,18 @@ def _duel(engine: Engine, partie: PartieSimulee) -> Iterator[Duel]:
     deck, graines = preparer(partie)
     # Sans adversaire, le joueur 1 n'a pas de deck : s'il piochait à son tour, il perdrait aussitôt (deck vide).
     pioches = (1, 1) if partie.avec_adversaire or partie.tours == 1 else (1, 0)
-    duel = engine.creer_duel(graines=graines, flags=DUEL_MODE_MR5, pioches=pioches, cartes=partie.cartes,
-                             inconnues=_inconnues(engine, partie))
+    # Face à un endboard, le joueur 0 joue comme s'il jouait second : il pioche et peut attaquer dès son premier tour.
+    flags = DUEL_MODE_MR5 | (DUEL_1ST_TURN_DRAW | DUEL_ATTACK_FIRST_TURN if partie.avec_terrain else 0)
+    lp = (8000, partie.terrain.lp if partie.avec_terrain else 8000)
+    duel = engine.creer_duel(graines=graines, flags=flags, pioches=pioches, cartes=partie.cartes,
+                             inconnues=_inconnues(engine, partie), lp=lp)
     try:
         _installer(duel, 0, deck, partie.extra, partie.main)
         if partie.avec_adversaire:
-            adversaire = partie.adversaire
-            _installer(duel, 1, preparer_adversaire(partie), adversaire.extra, adversaire.main)
+            adversaire = partie.adversaire or Adversaire()
+            _installer(duel, 1, preparer_adversaire(partie) if partie.adversaire else [], adversaire.extra, adversaire.main)
+        if partie.avec_terrain:
+            _poser_terrain(engine, duel, partie.terrain)
         duel.demarrer()
         yield duel
     finally:
@@ -315,6 +414,165 @@ def _installer(duel, joueur: int, deck: list[int], extra: tuple[int, ...], main:
     for location, cartes in ((LOCATION_DECK, deck), (LOCATION_EXTRA, extra), (LOCATION_HAND, main)):
         for code in cartes:
             duel.ajouter_carte(code, joueur, location)
+
+
+JOUEUR_TERRAIN = 1  # l'endboard est toujours celui du joueur 1 : le joueur 0 commence contre lui
+
+
+def _poser_terrain(engine: Engine, duel: Duel, terrain: Terrain):
+    """Pose l'endboard du joueur 1 par l'API `Debug` d'EDOPro, comme un puzzle : monstres invoqués (correctement ou
+    non) avec leurs matériels, magies et pièges, équipements, cibles durables et compteurs, puis les piles."""
+    p = JOUEUR_TERRAIN
+    lignes = ["local m, s = {}, {}"]
+    for carte in terrain.monstres:
+        q = carte.sequence
+        lignes.append(f"m[{q}] = Debug.AddCard({carte.code}, {p}, {p}, LOCATION_MZONE, {q}, {carte.position}, "
+                      f"{'true' if carte.correcte else 'false'})")
+        invocation = _invocation(engine, carte)
+        if invocation:
+            lignes.append(f"Debug.PreSummon(m[{q}], {invocation[0]}, {invocation[1]})")
+        # La zone étant occupée, chaque carte ajoutée sur elle devient un matériel du monstre.
+        lignes += [f"Debug.AddCard({code}, {p}, {p}, LOCATION_MZONE, {q}, POS_FACEUP_ATTACK)" for code in carte.materiaux]
+    for carte in terrain.magies_pieges:
+        lignes.append(f"s[{carte.sequence}] = Debug.AddCard({carte.code}, {p}, {p}, LOCATION_SZONE, {carte.sequence}, "
+                      f"{carte.position})")
+    for zone, cartes in (("m", terrain.monstres), ("s", terrain.magies_pieges)):
+        for carte in cartes:
+            moi = f"{zone}[{carte.sequence}]"
+            if carte.equipe is not None:
+                lignes.append(f"Debug.PreEquip({moi}, m[{carte.equipe}])")
+            lignes += [f"Debug.PreSetTarget({moi}, m[{cible}])" for cible in carte.cibles]
+            lignes += [f"Debug.PreAddCounter({moi}, {type_}, {nombre})" for type_, nombre in carte.compteurs]
+    lignes += [f"Debug.AddCard({code}, {p}, {p}, LOCATION_GRAVE, 0, POS_FACEUP)" for code in terrain.cimetiere]
+    lignes += [f"Debug.AddCard({code}, {p}, {p}, LOCATION_REMOVED, 0, {'POS_FACEUP' if recto else 'POS_FACEDOWN'})"
+               for code, recto in terrain.bannis]
+    lignes += [f"Debug.AddCard({code}, {p}, {p}, LOCATION_EXTRA, 0, POS_FACEUP_DEFENSE)" for code in terrain.extra_recto]
+    try:
+        duel.executer("\n".join(lignes), "endboard.lua")
+    except ErreurScript as erreur:
+        raise PartieInvalide(f"Endboard impossible à poser : {erreur}") from erreur
+
+
+def _invocation(engine: Engine, carte: CarteTerrain) -> tuple[int, int] | None:
+    """(type d'invocation, zone d'origine) d'un monstre posé : le sien, sinon celui de son type de carte. Un monstre
+    face verso n'a pas été invoqué : il a été posé."""
+    if carte.invocation is not None:
+        return (carte.invocation, carte.depuis or 0) if carte.invocation else None
+    if not carte.position & (POS_FACEUP_ATTACK | POS_FACEUP_DEFENSE):
+        return None
+    type_carte = engine.base.type(carte.code)
+    for bit, invocation, depuis in INVOCATIONS_PAR_TYPE:
+        if type_carte & bit:
+            return invocation, depuis
+    return (SUMMON_TYPE_NORMAL, LOCATION_HAND) if type_carte & TYPE_MONSTER else None
+
+
+# Lecture d'un endboard en cours de partie : ce que les requêtes du moteur ne donnent pas (type d'invocation, invocation
+# correcte, équipements et cibles durables vers ses propres monstres), écrit par `Debug.Message`.
+LECTURE_TERRAIN = """
+local p = %d
+for c in aux.Next(Duel.GetFieldGroup(p, LOCATION_MZONE, 0)) do
+  Debug.Message("M|" .. c:GetSequence() .. "|" .. c:GetSummonType() .. "|" .. c:GetSummonLocation() .. "|"
+    .. (c:IsStatus(STATUS_PROC_COMPLETE) and 1 or 0))
+end
+for c in aux.Next(Duel.GetFieldGroup(p, LOCATION_ONFIELD, 0)) do
+  local zone = c:IsLocation(LOCATION_MZONE) and "M" or "S"
+  local equipe = c:GetEquipTarget()
+  if equipe and equipe:IsControler(p) and equipe:IsLocation(LOCATION_MZONE) then
+    Debug.Message("E|" .. zone .. "|" .. c:GetSequence() .. "|" .. equipe:GetSequence())
+  end
+  for cible in aux.Next(c:GetCardTarget()) do
+    if cible ~= equipe and cible:IsControler(p) and cible:IsLocation(LOCATION_MZONE) then
+      Debug.Message("C|" .. zone .. "|" .. c:GetSequence() .. "|" .. cible:GetSequence())
+    end
+  end
+end
+"""
+
+
+def lire_terrain(engine: Engine, duel: Duel, joueur: int) -> dict:
+    """Endboard d'un joueur au format de `terrain` (JSON), et ce qui lui reste : deck (main comprise), Extra Deck face
+    verso et main, au format d'`adversaire`."""
+    invocations: dict[int, tuple[int, int, bool]] = {}
+    equipes: dict[tuple[str, int], int] = {}
+    cibles: dict[tuple[str, int], list[int]] = {}
+    for ligne in duel.executer(LECTURE_TERRAIN % joueur, "lecture-endboard.lua"):
+        champs = ligne.split("|")
+        if champs[0] == "M":
+            sequence, type_, depuis, correcte = (int(v) for v in champs[1:5])
+            invocations[sequence] = (type_, depuis, correcte == 1)
+        elif champs[0] in ("E", "C"):
+            cle = (champs[1], int(champs[2]))
+            if champs[0] == "E":
+                equipes[cle] = int(champs[3])
+            else:
+                cibles.setdefault(cle, []).append(int(champs[3]))
+    monstres = []
+    for sequence, carte in enumerate(duel.details(joueur, LOCATION_MZONE, FLAGS_CARTES)):
+        if carte is None:
+            continue
+        type_, depuis, correcte = invocations.get(sequence, (0, 0, True))
+        vue = {"sequence": sequence, "code": carte["code"], **_position(carte.get("position", 0)),
+               "invocation": type_, "correcte": correcte}
+        if ZONES.get(depuis) in ZONES_INVOCATION:
+            vue["depuis"] = ZONES[depuis]
+        monstres.append(_liens(vue, carte, equipes.get(("M", sequence)), cibles.get(("M", sequence))))
+    magies_pieges = []
+    for sequence, carte in enumerate(duel.details(joueur, LOCATION_SZONE, FLAGS_CARTES)[:6]):
+        if carte is None:
+            continue
+        vue = {"sequence": sequence, "code": carte["code"], "face": _face(carte)}
+        magies_pieges.append(_liens(vue, carte, equipes.get(("S", sequence)), cibles.get(("S", sequence))))
+    piles = {nom: duel.details(joueur, location, QUERY_CODE | QUERY_POSITION)
+             for nom, location in (("main", LOCATION_HAND), ("deck", LOCATION_DECK), ("cimetiere", LOCATION_GRAVE),
+                                   ("bannis", LOCATION_REMOVED), ("extra", LOCATION_EXTRA))}
+    codes = {nom: [c["code"] for c in cartes if c] for nom, cartes in piles.items()}
+    extra_recto = [c["code"] for c in piles["extra"] if c and _face(c) == "recto"]
+    extra_verso = [c["code"] for c in piles["extra"] if c and _face(c) == "verso"]
+    terrain = {
+        "lp": duel.terrain()["joueurs"][joueur]["lp"],
+        "monstres": monstres,
+        "magiesPieges": magies_pieges,
+        "cimetiere": codes["cimetiere"],
+        "bannis": [{"code": c["code"], "face": _face(c)} for c in piles["bannis"] if c],
+        "extraRecto": extra_recto,
+    }
+    camp = {"deck": codes["deck"] + codes["main"], "extra": extra_verso, "main": codes["main"]}
+    return {"terrain": terrain, "camp": camp}
+
+
+def _liens(vue: dict, carte: dict, equipe: int | None, cibles: list[int] | None) -> dict:
+    if carte.get("materiaux"):
+        vue["materiaux"] = carte["materiaux"]
+    if carte.get("compteurs"):
+        vue["compteurs"] = [{"type": type_, "nombre": nombre} for type_, nombre in sorted(carte["compteurs"].items())]
+    if equipe is not None:
+        vue["equipe"] = equipe
+    if cibles:
+        vue["cibles"] = sorted(cibles)
+    return vue
+
+
+def terrain_en_fin_de_tour(engine: Engine, partie: PartieSimulee, choix: list[Choix], joueur: int = 0) -> dict:
+    """Endboard d'une ligne enregistrée : le terrain du joueur `joueur` (l'auteur) à la fin de son premier tour, ou à la
+    fin de la ligne si elle s'arrête avant. Les cartes de l'autre joueur n'en font pas partie.
+
+    Lève `LigneNonRejouee` si la ligne ne se rejoue plus jusque-là (choix refusé, empreinte divergente…).
+    """
+    # Fin du premier tour de l'auteur : début du tour 2 s'il commençait, du tour 3 s'il jouait second.
+    arret = 1 if joueur == 0 else 2
+
+    def jouer(partie: PartieSimulee) -> tuple[dict, dict | None]:
+        with _duel(engine, partie) as duel:
+            resultat = _Rejeu(engine, duel, choix, partie.avec_adversaire, min(partie.tours, arret)).jouer()
+            if resultat["statut"] in ("divergent", "invalide", "non-supporte"):
+                return resultat, None
+            return resultat, lire_terrain(engine, duel, joueur)
+
+    (resultat, lu), _ = _aux_numeros_de_la_partie(engine, partie, jouer, lambda joue: joue[0])
+    if lu is None:
+        raise LigneNonRejouee(resultat.get("erreur") or "La ligne ne se rejoue plus jusqu'à son endboard.")
+    return {"statut": resultat["statut"], "tour": resultat["plateau"]["tour"], **lu}
 
 
 class _Rejeu:

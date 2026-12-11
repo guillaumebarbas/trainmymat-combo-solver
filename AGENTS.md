@@ -7,7 +7,7 @@ et les scripts de cartes Project Ignis, tous deux sous **AGPL-3.0** : le service
 (`LICENSE`, `NOTICE.md`) et son code doit rester publiable. Le front et le backend ne l'appellent
 qu'en HTTP/JSON : ne jamais lier ce moteur ni ces scripts au backend Java ou à l'application.
 
-Trois usages :
+Quatre usages :
 
 - `POST /generer` — graphe TrainMyMat à partir d'un deck et d'une main : rejeu déterministe du duel
   (`solver/simulation.py`) → exploration bornée avec fusion des états équivalents
@@ -42,6 +42,17 @@ Trois usages :
   passer (Ash Blossom sur une recherche). À 0, la fenêtre est « libre » (Magie Jeu-Rapide, Effet Rapide sans
   déclencheur) : le front la passe d'office en Draw, Standby et End Phase, comme EDOPro. Le champ n'entre pas dans
   l'empreinte.
+  Le champ optionnel `terrain` (mode Endboard) pose avant le début du duel l'endboard du joueur 1 par l'API `Debug`
+  d'EDOPro, comme un puzzle : `lp`, `monstres` (rang 0-6, `position`, `face`, `invocation` = SUMMON_TYPE_* et `depuis`,
+  sinon déduits du type de la carte ; `correcte` = STATUS_PROC_COMPLETE ; `materiaux`, `compteurs`, `cibles`),
+  `magiesPieges` (rang 0-5, 5 = Terrain ; `equipe` = rang du monstre équipé), `cimetiere`, `bannis` (`face`),
+  `extraRecto`. Sa main et ses decks restent `adversaire`. Le joueur 0 pioche et peut attaquer dès le tour 1
+  (`DUEL_1ST_TURN_DRAW`, `DUEL_ATTACK_FIRST_TURN`) ; sa main de départ compte alors 5 cartes au plus. Absent, null
+  ou vide : rien ne change.
+- `POST /simulation/terrain` — endboard d'une ligne enregistrée : même partie que `/simulation/etat`, `choix` de la
+  ligne et `joueur` de son auteur. Rejoue jusqu'à la fin du premier tour de l'auteur (ou la fin de la ligne) et rend
+  `terrain` (format ci-dessus, posable tel quel) et `camp` (`deck` restant main comprise, `extra` face verso, `main`,
+  au format d'`adversaire`), sans les cartes de l'autre joueur. 400 si la ligne ne se rejoue plus jusque-là.
 - `POST /simulation/graphe` — graphe TrainMyMat tiré des lignes d'un arbre de simulation
   (`solver/graphe_simulation.py`) : même partie que `/simulation/etat` (deck, main, graine,
   `adversaire`, `tours`), `joueur` (0, ou 1 quand l'utilisateur joue en second), `titre` et

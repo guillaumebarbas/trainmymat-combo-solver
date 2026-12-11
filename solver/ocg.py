@@ -75,7 +75,9 @@ DUEL_STATUS_END = 0
 DUEL_STATUS_AWAITING = 1
 DUEL_STATUS_CONTINUE = 2
 
+DUEL_ATTACK_FIRST_TURN = 0x2
 DUEL_PSEUDO_SHUFFLE = 0x10
+DUEL_1ST_TURN_DRAW = 0x200
 DUEL_MODE_MR5 = 0x800 | 0x2000 | 0x4000 | 0x8000 | 0x20000
 
 
@@ -175,6 +177,7 @@ def chemins_cdb(dossier: Path) -> list[Path]:
 
 MAX_JETONS_PAR_CARTE = 9
 OCG_LOG_TYPE_ERROR = 0  # erreur d'un script de carte (Lua), les autres types sont des messages de débogage
+OCG_LOG_TYPE_FROM_SCRIPT = 1  # `Debug.Message` d'un script : sortie des scripts que le service exécute lui-même
 MAX_ERREURS_JOURNALISEES = 200  # messages distincts par processus : le journal ne se remplit pas d'une même panne
 TAILLE_LOT_CHARGEMENT = 300  # cartes par duel quand on vérifie le chargement de tous les scripts (15 000 en 2 s)
 # Illustration alternative : alias à moins de 10 du code (règle d'ocgcore, `interpreter::register_card`).
@@ -340,6 +343,7 @@ class Engine:
         self._lecteur_cartes_fini = DataReaderDone(lambda payload, data: None)
         self._lecteur_scripts = ScriptReader(self._lire_script)
         self._capture: list[str] | None = None
+        self._sortie_script: list[str] | None = None
         self._erreurs_journalisees: set[str] = set()
         self._journal = LogHandler(self._noter_journal)
 
@@ -363,10 +367,19 @@ class Engine:
         data.link_marker = def_ if type_ & TYPE_LINK else 0
 
     def _noter_journal(self, payload, texte, type_):
-        """Erreur d'un script : gardée pendant une vérification, sinon journalisée une fois (carte sans son effet)."""
+        """Erreur d'un script : gardée pendant une vérification, sinon journalisée une fois (carte sans son effet).
+
+        Pendant `Duel.executer`, les `Debug.Message` du script exécuté sont gardés, ses erreurs aussi.
+        """
+        if type_ == OCG_LOG_TYPE_FROM_SCRIPT and self._sortie_script is not None:
+            self._sortie_script.append((texte or b"").decode(errors="replace"))
+            return
         if type_ != OCG_LOG_TYPE_ERROR:
             return
         message = (texte or b"").decode(errors="replace")[:300]
+        if self._sortie_script is not None:
+            self._sortie_script.append("ERREUR|" + message)
+            return
         if self._capture is not None:
             self._capture.append(message)
         elif message not in self._erreurs_journalisees and len(self._erreurs_journalisees) < MAX_ERREURS_JOURNALISEES:
@@ -426,8 +439,9 @@ class Engine:
 
     def creer_duel(self, seed: int = 1, *, graines: tuple[int, int, int, int] | None = None,
                    flags: int = DUEL_MODE_MR5 | DUEL_PSEUDO_SHUFFLE, pioches: tuple[int, int] = (1, 1),
-                   cartes: Iterable[int] = (), inconnues: frozenset[int] = frozenset()) -> "Duel":
-        """`pioches` : cartes piochées par chaque joueur au début de son tour (0 : il ne pioche pas).
+                   cartes: Iterable[int] = (), inconnues: frozenset[int] = frozenset(),
+                   lp: tuple[int, int] = (8000, 8000)) -> "Duel":
+        """`pioches` : cartes piochées par chaque joueur au début de son tour (0 : il ne pioche pas) ; `lp` : LP de départ.
 
         `cartes` : celles des deux decks, pour citer dans les scripts celles dont le numéro est relié ; `inconnues` :
         celles à jouer sans données ni script.
@@ -436,7 +450,7 @@ class Engine:
         identifiant = self._dernier_duel
         self._numeros[identifiant] = _NumerosDuel(self._reecrits(set(cartes) - inconnues), inconnues)
         try:
-            return self._creer_duel(identifiant, seed, graines, flags, pioches)
+            return self._creer_duel(identifiant, seed, graines, flags, pioches, lp)
         except BaseException:
             self.oublier_duel(identifiant)
             raise
@@ -445,12 +459,12 @@ class Engine:
         self._numeros.pop(identifiant, None)
 
     def _creer_duel(self, identifiant: int, seed: int, graines: tuple[int, int, int, int] | None, flags: int,
-                    pioches: tuple[int, int]) -> "Duel":
+                    pioches: tuple[int, int], lp: tuple[int, int]) -> "Duel":
         options = OCGDuelOptions()
         options.seed[:] = list(graines) if graines else [seed, seed * 3 + 1, seed * 7 + 2, seed * 11 + 3]
         options.flags = flags
-        for equipe, pioche in zip((options.team1, options.team2), pioches):
-            equipe.startingLP, equipe.startingDrawCount, equipe.drawCountPerTurn = 8000, 0, pioche
+        for equipe, pioche, points in zip((options.team1, options.team2), pioches, lp):
+            equipe.startingLP, equipe.startingDrawCount, equipe.drawCountPerTurn = points, 0, pioche
         options.payload1 = options.payload2 = identifiant
         options.cardReader = self._lecteur_cartes
         options.scriptReader = self._lecteur_scripts
@@ -469,6 +483,10 @@ class Engine:
         return duel
 
 
+class ErreurScript(RuntimeError):
+    """Script exécuté par le service refusé par le moteur (erreur Lua)."""
+
+
 class Duel:
     def __init__(self, engine: Engine, pointeur: ctypes.c_void_p, identifiant: int):
         self.engine = engine
@@ -482,6 +500,23 @@ class Duel:
 
     def demarrer(self):
         self.lib.OCG_StartDuel(self.pointeur)
+
+    def executer(self, script: str, nom: str = "service.lua") -> list[str]:
+        """Exécute un script Lua dans ce duel (API `Debug` d'EDOPro…) et renvoie ses `Debug.Message`.
+
+        Une erreur du script lève `ErreurScript` avec le message du moteur.
+        """
+        contenu = script.encode()
+        self.engine._sortie_script = []
+        try:
+            charge = self.lib.OCG_LoadScript(self.pointeur, contenu, len(contenu), nom.encode())
+            sortie = self.engine._sortie_script
+        finally:
+            self.engine._sortie_script = None
+        erreurs = [ligne[len("ERREUR|"):] for ligne in sortie if ligne.startswith("ERREUR|")]
+        if erreurs or not charge:
+            raise ErreurScript(erreurs[0] if erreurs else f"Script {nom} refusé par le moteur.")
+        return sortie
 
     def avancer(self) -> tuple[int, list[bytes]]:
         """Fait tourner le moteur jusqu'à une attente ou la fin ; renvoie les messages."""

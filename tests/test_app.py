@@ -411,3 +411,72 @@ def test_l_etat_des_depots_d_origine_compare_les_versions_en_service(client, mon
     assert [c["cle"] for c in corps["composants"]] == ["ocgcore", "scripts", "cartes", "chaines"]
     assert {c["statut"] for c in corps["composants"]} == {"a-jour"}
     assert corps["moteurEdopro"]["statut"] == "inconnu"
+
+
+# --- Mode Endboard : terrain posé au départ, endboard d'une ligne --------------------------------------------------
+
+LINKURIBOH, UTOPIA, AXE = 41999284, 84013237, 40619825
+ENDBOARD = {
+    "lp": 7000,
+    "monstres": [{"sequence": 5, "code": LINKURIBOH},
+                 {"sequence": 2, "code": UTOPIA, "materiaux": [STRATOS, STRATOS]}],
+    "magiesPieges": [{"sequence": 1, "code": AXE, "equipe": 2}, {"sequence": 3, "code": POLY, "face": "verso"}],
+    "cimetiere": [LIQUID],
+    "bannis": [{"code": STRATOS, "face": "verso"}],
+}
+FACE_A_L_ENDBOARD = {**HERO, "main": [STRATOS, LIQUID], "adversaire": {"deck": [LIQUID, LIQUID], "main": [LIQUID]},
+                     "terrain": ENDBOARD}
+
+
+@pytest.mark.skipif(not MOTEUR_DISPONIBLE, reason="Moteur non construit : lancer ./build_core.sh")
+def test_simulation_pose_l_endboard_du_joueur_1(client):
+    reponse = client.post("/simulation/etat", json=FACE_A_L_ENDBOARD, headers=JETON)
+
+    assert reponse.status_code == 200
+    endboard = reponse.json()["plateau"]["joueurs"][1]
+    assert endboard["lp"] == 7000
+    assert (endboard["monstres"][2]["code"], endboard["monstres"][2]["atk"]) == (UTOPIA, 3500)
+    assert (endboard["magiesPieges"][3]["code"], endboard["magiesPieges"][3]["face"]) == (POLY, "verso")
+    assert [c["code"] for c in endboard["cimetiere"]] == [LIQUID]
+
+
+@pytest.mark.parametrize("terrain", [
+    {"monstres": [{"sequence": 7, "code": STRATOS}]},
+    {"monstres": [{"sequence": 2, "code": STRATOS}, {"sequence": 2, "code": LIQUID}]},
+    {"magiesPieges": [{"sequence": 1, "code": AXE, "equipe": 4}]},
+    {"monstres": [{"sequence": 2, "code": STRATOS, "position": "couchee"}]},
+    {"lp": 0, "monstres": [{"sequence": 2, "code": STRATOS}]},
+    {"cimetiere": [0]},
+])
+def test_simulation_refuse_un_endboard_impossible(client, terrain):
+    reponse = client.post("/simulation/etat", json={**FACE_A_L_ENDBOARD, "terrain": terrain}, headers=JETON)
+
+    assert reponse.status_code in (400, 422)
+
+
+def test_simulation_face_a_un_endboard_refuse_une_main_de_plus_de_5_cartes(client):
+    requete = {**FACE_A_L_ENDBOARD, "deck": [STRATOS] * 10, "main": [STRATOS] * 6}
+
+    reponse = client.post("/simulation/etat", json=requete, headers=JETON)
+
+    assert reponse.status_code == 400 and "5 cartes" in reponse.json()["detail"]
+
+
+@pytest.mark.skipif(not MOTEUR_DISPONIBLE, reason="Moteur non construit : lancer ./build_core.sh")
+def test_l_endboard_relu_d_une_partie_se_repose_tel_quel(client):
+    lu = client.post("/simulation/terrain", json={**FACE_A_L_ENDBOARD, "joueur": 1}, headers=JETON)
+
+    assert lu.status_code == 200
+    corps = lu.json()
+    assert corps["terrain"]["lp"] == 7000 and corps["camp"]["main"] == [LIQUID]
+    reposee = client.post("/simulation/etat", json={**FACE_A_L_ENDBOARD, "terrain": corps["terrain"]}, headers=JETON)
+    assert reposee.json()["plateau"] == client.post("/simulation/etat", json=FACE_A_L_ENDBOARD, headers=JETON).json()["plateau"]
+
+
+@pytest.mark.skipif(not MOTEUR_DISPONIBLE, reason="Moteur non construit : lancer ./build_core.sh")
+def test_l_endboard_d_une_ligne_qui_ne_se_rejoue_plus_renvoie_400(client):
+    requete = {**HERO, "choix": [{"indices": [0], "empreinte": "0" * 16}]}
+
+    reponse = client.post("/simulation/terrain", json=requete, headers=JETON)
+
+    assert reponse.status_code == 400

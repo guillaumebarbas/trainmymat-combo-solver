@@ -10,7 +10,7 @@ import os
 import time
 from contextlib import asynccontextmanager
 from threading import Lock, Thread
-from typing import Annotated
+from typing import Annotated, Literal
 
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field, field_validator
@@ -19,9 +19,12 @@ from solver import amont
 from solver.cartes import Donnees, MiseAJourImpossible, dernier_commit, donnees_du_service
 from solver.numeros import couverture
 from solver.graphe_simulation import MAX_LIGNES, TITRE_PAR_DEFAUT, DemandeGraphe, LigneSimulee, graphe_des_lignes
-from solver.ocg import Engine
+from solver.ocg import POS_FACEDOWN_ATTACK, POS_FACEDOWN_DEFENSE, POS_FACEUP_ATTACK, POS_FACEUP_DEFENSE, Engine
 from solver.service import RequeteInvalide, Requete, generer
-from solver.simulateur import MAX_TOURS, Adversaire, Choix, PartieInvalide, PartieSimulee, simuler, valider
+from solver.simulateur import (
+    MAX_TOURS, ZONES_INVOCATION, Adversaire, CarteTerrain, Choix, LigneNonRejouee, PartieInvalide, PartieSimulee, Terrain,
+    simuler, terrain_en_fin_de_tour, valider,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("combo-solver")
@@ -86,6 +89,58 @@ class AdversaireDTO(BaseModel):
     main: list[Code] = Field(default_factory=list, max_length=6)
 
 
+class CompteurDTO(BaseModel):
+    type: int = Field(..., ge=1, le=0xFFFF)
+    nombre: int = Field(..., ge=1, le=999)
+
+
+class CarteTerrainDTO(BaseModel):
+    """Carte posée de l'endboard : monstre (rangs 0-6, 5 et 6 = zones Extra) ou magie-piège (0-5, 5 = Terrain)."""
+    sequence: int = Field(..., ge=0, le=6)
+    code: Code
+    position: Literal["attaque", "defense"] = "attaque"
+    face: Literal["recto", "verso"] = "recto"
+    # Type d'invocation du moteur (SUMMON_TYPE_*) et zone d'origine ; absent : déduit du type de la carte.
+    invocation: int | None = Field(None, ge=0, le=0xFFFFFFFF)
+    depuis: Literal["main", "deck", "cimetiere", "bannis", "extra"] | None = None
+    correcte: bool = True
+    materiaux: list[Code] = Field(default_factory=list, max_length=20)
+    compteurs: list[CompteurDTO] = Field(default_factory=list, max_length=10)
+    equipe: int | None = Field(None, ge=0, le=6)
+    cibles: list[int] = Field(default_factory=list, max_length=7)
+
+    def carte(self, monstre: bool) -> CarteTerrain:
+        recto = self.face == "recto"
+        if monstre and self.position == "defense":
+            position = POS_FACEUP_DEFENSE if recto else POS_FACEDOWN_DEFENSE
+        else:
+            position = POS_FACEUP_ATTACK if recto else (POS_FACEDOWN_ATTACK if monstre else POS_FACEDOWN_DEFENSE)
+        return CarteTerrain(
+            self.code, self.sequence, position, self.invocation, ZONES_INVOCATION.get(self.depuis) if self.depuis else None,
+            self.correcte, tuple(self.materiaux), tuple((c.type, c.nombre) for c in self.compteurs), self.equipe,
+            tuple(self.cibles))
+
+
+class BanniDTO(BaseModel):
+    code: Code
+    face: Literal["recto", "verso"] = "recto"
+
+
+class TerrainDTO(BaseModel):
+    """Endboard du joueur 1, posé avant le début du duel (mode Endboard) ; sa main et ses decks sont `adversaire`."""
+    lp: int = Field(8000, ge=1, le=999_999)
+    monstres: list[CarteTerrainDTO] = Field(default_factory=list, max_length=7)
+    magiesPieges: list[CarteTerrainDTO] = Field(default_factory=list, max_length=6)
+    cimetiere: list[Code] = Field(default_factory=list, max_length=75)
+    bannis: list[BanniDTO] = Field(default_factory=list, max_length=75)
+    extraRecto: list[Code] = Field(default_factory=list, max_length=15)
+
+    def terrain(self) -> Terrain:
+        return Terrain(
+            self.lp, tuple(c.carte(True) for c in self.monstres), tuple(c.carte(False) for c in self.magiesPieges),
+            tuple(self.cimetiere), tuple((b.code, b.face == "recto") for b in self.bannis), tuple(self.extraRecto))
+
+
 class PartieDTO(BaseModel):
     """Partie rejouée par le simulateur, commune à `/simulation/etat` et `/simulation/graphe`."""
     deck: list[Code] = Field(..., min_length=1, max_length=60)
@@ -99,6 +154,8 @@ class PartieDTO(BaseModel):
     tours: int = Field(1, ge=1, le=MAX_TOURS)
     # Partie enregistrée avant la correspondance des numéros (`solver/numeros.py`) : ses versions n'ont pas `numeros`.
     anciensNumeros: bool = False
+    # Mode Endboard : terrain du joueur 1 posé au départ. Absent ou null : partie d'avant ce champ.
+    terrain: TerrainDTO | None = None
 
     @field_validator("graine")
     @classmethod
@@ -111,12 +168,18 @@ class PartieDTO(BaseModel):
         adverse = self.adversaire
         adversaire = Adversaire(tuple(adverse.deck), tuple(adverse.extra), tuple(adverse.main)) if adverse else None
         return PartieSimulee(tuple(self.deck), tuple(self.extra), tuple(self.main), int(self.graine), adversaire, self.tours,
-                             self.anciensNumeros)
+                             self.anciensNumeros, self.terrain.terrain() if self.terrain else None)
 
 
 class SimulationDTO(PartieDTO):
     choix: list[ChoixDTO] = Field(default_factory=list, max_length=1500)
     evenementsDepuis: int = Field(0, ge=0)
+
+
+class TerrainLigneDTO(PartieDTO):
+    """Ligne enregistrée dont on veut l'endboard : ses choix depuis le début de partie et le joueur de son auteur."""
+    choix: list[ChoixDTO] = Field(default_factory=list, max_length=1500)
+    joueur: int = Field(0, ge=0, le=1)
 
 
 class CouvertureDTO(BaseModel):
@@ -295,6 +358,22 @@ def etat_simulation(requete: SimulationDTO, x_solver_token: str = Header(default
     if resultat.pop("anciensNumeros"):
         del jouee_avec["numeros"]
     return {**resultat, "versions": jouee_avec}
+
+
+@app.post("/simulation/terrain")
+def terrain_simulation(requete: TerrainLigneDTO, x_solver_token: str = Header(default="")):
+    """Endboard d'une ligne : le terrain de son auteur (`joueur`) à la fin de son premier tour, au format de `terrain`,
+    et ce qui lui reste au format d'`adversaire` (`camp`). 400 si la ligne ne se rejoue plus jusque-là."""
+    verifier_jeton(x_solver_token)
+    partie = requete.partie()
+    try:
+        valider(partie)
+        with _verrou:
+            resultat = terrain_en_fin_de_tour(engine(), partie, _choix(requete.choix), requete.joueur)
+    except (PartieInvalide, LigneNonRejouee) as erreur:
+        raise HTTPException(status_code=400, detail=str(erreur)) from erreur
+    logger.info("Endboard lu : tour %s, %d monstres", resultat["tour"], len(resultat["terrain"]["monstres"]))
+    return resultat
 
 
 @app.post("/simulation/graphe")
