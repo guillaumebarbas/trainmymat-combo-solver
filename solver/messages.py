@@ -235,7 +235,9 @@ def _unselect(m: Message, l: Lecteur):
 def _chain(m: Message, l: Lecteur):
     m.joueur = l.u8()
     m.extra["speciaux"], m.extra["force"] = l.u8(), l.u8()
-    l.u32(), l.u32()
+    # Moments (`hint_timing`) du joueur qui décide, puis de l'autre camp : invocation, attaque, Standby…
+    l.u32()
+    m.extra["moments_autre_camp"] = l.u32()
     cartes = []
     for _ in range(l.u32()):
         code, loc = l.u32(), l.loc()

@@ -876,9 +876,12 @@ def decision_exposee(d: M.Message) -> _Decision:
         options = [_Option("activation", M.rep_i32(i), c.code, c.loc, c.description) for i, c in enumerate(d.cartes)]
         if not d.extra["force"]:
             options.append(_Option("passer", M.rep_i32(-1)))
-        # Activations déclenchées par ce qui vient de se passer ; à 0, la fenêtre est « libre » (Magie Jeu-Rapide,
-        # Effet Rapide sans déclencheur) et EDOPro la passe par défaut. Hors empreinte : les replays restent valides.
-        return _Decision("chaine", options, infos={"speciaux": d.extra["speciaux"]})
+        # Activations déclenchées par ce qui vient de se passer ou dont le moment prévu tombe maintenant (Standby…) ; à 0,
+        # la fenêtre est « libre » (Magie Jeu-Rapide, Effet Rapide sans déclencheur) et EDOPro la passe par défaut.
+        # Moments de l'autre camp : bits TIMING_* bruts du moteur (invocation, attaque, Standby…). Hors empreinte : les
+        # replays restent valides.
+        return _Decision("chaine", options, infos={"speciaux": d.extra["speciaux"],
+                                                   "momentsAutreCamp": d.extra["moments_autre_camp"]})
     if d.type == M.MSG_SELECT_UNSELECT_CARD:
         return _carte_par_carte(d)
     if d.type == M.MSG_ANNOUNCE_CARD:

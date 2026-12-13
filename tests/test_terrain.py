@@ -246,3 +246,33 @@ def test_un_piege_pose_dans_l_endboard_s_active_pendant_le_tour_du_joueur_0(engi
 
     assert etat["decision"]["type"] == "chaine" and etat["decision"]["joueur"] == 1
     assert any(o["action"] == "activation" and o["code"] == impermanence for o in etat["decision"]["options"])
+
+
+@moteur
+def test_la_fenetre_de_l_endboard_dit_ce_que_l_autre_camp_vient_de_faire(engine):
+    fallen, albaz, mirrorjade = 30271097, 68468459, 44146295
+    timing_standby, timing_summon = 0x2, 0x40  # TIMING_* de constant.lua
+    # Le coût de Fallen envoie un monstre de l'Extra Deck qui cite Albaz : sans Mirrorjade, aucune fenêtre.
+    partie = replace(FACE_A_L_ENDBOARD, deck=(STRATOS,) * 10, main=(STRATOS,),
+                     adversaire=Adversaire(deck=(STRATOS,) * 5, extra=(mirrorjade,)),
+                     terrain=Terrain(monstres=(CarteTerrain(albaz, 2),),
+                                     magies_pieges=(CarteTerrain(fallen, 2, position=0x8),)))
+    choix: list[Choix] = []
+    etat = simuler(engine, partie, choix)
+    while etat["plateau"]["phase"] == "pioche":
+        choix.append(Choix((option(etat, "passer"),)))
+        etat = simuler(engine, partie, choix)
+    standby = etat["decision"]
+    choix.append(Choix((option(etat, "passer"),)))
+    choix.append(Choix((option(simuler(engine, partie, choix), "invocation-normale", STRATOS),)))
+    choix.append(Choix((simuler(engine, partie, choix)["decision"]["options"][0]["index"],)))  # zone
+    etat = simuler(engine, partie, choix)
+    while etat["decision"]["joueur"] == 0:  # déclencheur de Stratos refusé
+        choix.append(Choix((option(etat, "non"),)))
+        etat = simuler(engine, partie, choix)
+    apres_l_invocation = etat["decision"]
+
+    assert (standby["type"], standby["joueur"], standby["momentsAutreCamp"]) == ("chaine", 1, timing_standby)
+    assert apres_l_invocation["type"] == "chaine" and apres_l_invocation["momentsAutreCamp"] & timing_summon
+    # Hors empreinte, comme `speciaux` : mêmes options, même empreinte, et les replays enregistrés restent valides.
+    assert apres_l_invocation["empreinte"] == standby["empreinte"]
