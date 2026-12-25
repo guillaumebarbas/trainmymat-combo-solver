@@ -27,7 +27,8 @@ Statuts de `POST /simulation/etat` :
 - `decision` : une décision attend le joueur ;
 - `fin` : la partie est finie, `raison` vaut `fin-de-tour`, `victoire`, `defaite` ou `limite-atteinte` ;
 - `invalide` : le moteur a refusé un choix, la réponse reprend à cette décision ;
-- `divergent` : l'empreinte d'un choix ne correspond plus à la décision rejouée ;
+- `divergent` : l'empreinte d'un choix ne correspond plus à la décision rejouée. Un script qui a seulement ajouté ou
+  renuméroté les libellés de ses effets ne compte pas : la partie se rejoue ;
 - `non-supporte` : décision que le service ne sait pas encore exposer.
 
 ## Lancer le service

@@ -20,6 +20,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from itertools import pairwise, product
 
 from . import messages as M
 from .ocg import (
@@ -184,6 +185,13 @@ class _Option:
     details: dict | None = None
     systeme: int = 0  # texte système d'EDOPro servant de libellé (Attribut, Type…)
 
+    @property
+    def libelle(self) -> tuple[int, int] | None:
+        """Carte et libellé de l'effet proposé, 0 s'il n'en a pas ; rien pour une option sans effet de carte."""
+        if self.description >> 20:
+            return self.description >> 20, self.description
+        return (self.code, 0) if self.action == "activation" and self.code and not self.description else None
+
 
 @dataclass(frozen=True)
 class _Decision:
@@ -203,9 +211,13 @@ class _Decision:
             return self.encodeur(list(choix.indices))
         return b"".join(self.options[i].reponse for i in choix.indices)
 
-    def empreinte(self) -> str:
-        """Identifie la décision : un replay enregistré qui ne retrouve pas la même empreinte a divergé."""
-        options = [(o.action, o.code, o.loc and (o.loc.controleur, o.loc.location, o.loc.sequence), o.description,
+    def empreinte(self, anciens: dict[tuple[int, int], int] | None = None) -> str:
+        """Identifie la décision : un replay enregistré qui ne retrouve pas la même empreinte a divergé.
+
+        `anciens` donne l'empreinte qu'elle avait quand ces effets portaient un autre libellé (`_Libelles`).
+        """
+        options = [(o.action, o.code, o.loc and (o.loc.controleur, o.loc.location, o.loc.sequence),
+                    (anciens or {}).get(o.libelle, o.description),
                     sorted((o.details or {}).items())) for o in self.options]
         contenu = json.dumps([self.type, self.min, self.max, options])
         return hashlib.sha1(contenu.encode()).hexdigest()[:16]
@@ -229,6 +241,46 @@ class _Decision:
 MULTIPLES = {"cartes", "zone", "annonce-attribut", "annonce-type", "ordre", "somme"}
 # Décisions sans liste d'options : le choix porte une valeur, validée par le moteur.
 VALEUR_LIBRE = {"annonce-carte"}
+LIBELLES_PAR_CARTE = 16  # textes d'une carte dans la base d'EDOPro (str1 à str16)
+LIBELLES_CHERCHES = 2  # libellés inconnus d'une carte essayés ensemble : au-delà, trop d'empreintes à calculer
+
+
+class _Libelles:
+    """Reconnaît une décision enregistrée avant qu'un script ajoute ou renumérote les libellés de ses effets.
+
+    L'empreinte enregistrée ne se défait pas : on cherche les anciens libellés d'une carte qui la redonnent exactement,
+    preuve que rien d'autre n'a changé. Ils valent ensuite pour toute la partie.
+    """
+
+    def __init__(self):
+        self.anciens: dict[tuple[int, int], int] = {}  # (carte, libellé actuel) → libellé à l'enregistrement
+
+    def reconnait(self, vue: _Decision, empreinte: str) -> bool:
+        libelles = {o.libelle for o in vue.options if o.libelle}
+        if vue.empreinte() == empreinte:
+            self.anciens.update({(carte, libelle): libelle for carte, libelle in libelles})
+            return True
+        anciens = {(carte, libelle): self.anciens.get((carte, libelle), libelle) for carte, libelle in libelles}
+        if vue.empreinte(anciens) == empreinte:
+            self.anciens.update(anciens)
+            return True
+        for carte in sorted({carte for carte, _ in libelles}):
+            inconnus = sorted(l for l in libelles if l[0] == carte and l not in self.anciens)
+            if not 0 < len(inconnus) <= LIBELLES_CHERCHES:
+                continue
+            candidats = [0, *(carte << 20 | n for n in range(LIBELLES_PAR_CARTE))]
+            for essai in product(candidats, repeat=len(inconnus)):
+                essayes = {**anciens, **dict(zip(inconnus, essai))}
+                if self._dans_l_ordre(carte, essayes) and vue.empreinte(essayes) == empreinte:
+                    self.anciens.update(essayes)
+                    return True
+        return False
+
+    def _dans_l_ordre(self, carte: int, essayes: dict[tuple[int, int], int]) -> bool:
+        """Un libellé ajouté décale les suivants sans les croiser ; croisés, ce sont les effets qui ont changé de rang."""
+        numerotes = sorted((libelle, ancien) for (c, libelle), ancien in {**self.anciens, **essayes}.items()
+                           if c == carte and libelle and ancien)
+        return all(avant[1] <= apres[1] for avant, apres in pairwise(numerotes))
 
 
 class _SplitMix64:
@@ -589,6 +641,7 @@ class _Rejeu:
         # Monstres qui pouvaient attaquer à la dernière commande de Battle Phase (contrôleur, zone) → code : l'attaque
         # déclarée ne donne que l'emplacement de l'attaquant.
         self.attaquants: dict[tuple[int, int], int] = {}
+        self.libelles = _Libelles()
         # Réponses envoyées et, sur demande, journal au format de `simulation.py` (graphe d'une ligne).
         self.reponses: list[bytes] = []
         self.journal: list[tuple[int, M.Message]] | None = [] if journal else None
@@ -646,7 +699,7 @@ class _Rejeu:
                 vue = replace(vue, description=indice)
             if self.appliques < len(self.choix):
                 choix = self.choix[self.appliques]
-                if choix.empreinte and choix.empreinte != vue.empreinte():
+                if choix.empreinte and not self.libelles.reconnait(vue, choix.empreinte):
                     return self._resultat("divergent", self._vue_decision(decision, vue))
                 erreur = vue.erreur(choix)
                 if erreur:

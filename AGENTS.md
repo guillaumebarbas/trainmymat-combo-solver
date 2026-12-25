@@ -80,6 +80,9 @@ Quatre usages :
   `solver/numeros.py` les relie (YGOProDeck, à chaque mise à jour) ; le moteur lit alors la carte et son script sous le
   numéro de l'application. Les parties enregistrées avant n'ont pas `numeros` dans leurs versions et se jouent avec
   `anciensNumeros` (cartes reliées sans effet) : ne retirer aucune entrée de `solver/numeros_connus.json`.
+- Une mise à jour des cartes peut n'ajouter ou ne renuméroter que des libellés d'effets : l'empreinte des décisions
+  change, pas la partie. `_Libelles` (`solver/simulateur.py`) retrouve les anciens libellés qui redonnent l'empreinte
+  enregistrée ; ne pas changer ce qui entre dans `_Decision.empreinte`, tous les replays enregistrés divergeraient.
 - `./mettre_a_jour_cartes.sh` avance les épingles de l'image (`build_core.sh`, `NOTICE.md`), reconstruit `vendor/`
   et relance les tests ; utile pour que les tests et un conteneur neuf partent de données récentes.
 - Le contrat de sortie de `/generer` et de `/simulation/graphe` doit rester valide pour
