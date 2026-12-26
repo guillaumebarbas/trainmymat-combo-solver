@@ -17,6 +17,10 @@ RUN ./build_core.sh \
 # nuit à l'appel du backend (POST /cartes/mettre-a-jour). 0 : le service garde les données épinglées ci-dessus.
 ENV COMBO_SOLVER_CARTES_AUTO=1
 
+# Processus de réflexion du bot (POST /simulation/bot) par worker uvicorn, en priorité basse, créés au premier coup
+# demandé. Total = COMBO_SOLVER_WORKERS × cette valeur : autant de moteurs en mémoire en plus de ceux des workers.
+ENV COMBO_SOLVER_BOT_PROCESSUS=2
+
 COPY solver ./solver
 COPY app.py LICENSE NOTICE.md ./
 

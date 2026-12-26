@@ -13,10 +13,15 @@ from threading import Lock, Thread
 from typing import Annotated, Literal
 
 from fastapi import FastAPI, Header, HTTPException
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AfterValidator, BaseModel, Field
 
 from solver import amont
+from solver.bot.niveaux import NIVEAUX
+from solver.bot.position import PositionInvalide
+from solver.bot.processus import Apprentissage, BotOccupe, Reflexions
+from solver.bot.savoir import ACTIONS_MAX, Savoir
 from solver.cartes import Donnees, MiseAJourImpossible, dernier_commit, donnees_du_service
+from solver.duel import etat_du_duel
 from solver.numeros import couverture
 from solver.graphe_simulation import MAX_LIGNES, TITRE_PAR_DEFAUT, DemandeGraphe, LigneSimulee, graphe_des_lignes
 from solver.ocg import POS_FACEDOWN_ATTACK, POS_FACEDOWN_DEFENSE, POS_FACEUP_ATTACK, POS_FACEUP_DEFENSE, Engine
@@ -36,6 +41,7 @@ async def cycle_de_vie(_app: FastAPI):
     if os.environ.get("COMBO_SOLVER_CARTES_AUTO") == "1":
         Thread(target=_mettre_a_jour_les_cartes_au_demarrage, name="cartes-au-demarrage", daemon=True).start()
     yield
+    BOT.arreter()
 
 
 def _mettre_a_jour_les_cartes_au_demarrage():
@@ -55,8 +61,15 @@ _moteur: tuple[Donnees, Engine] | None = None
 # Le moteur et ses callbacks ctypes ne sont pas prévus pour un usage concurrent : un moteur par processus
 # (plusieurs workers uvicorn pour servir en parallèle).
 _verrou = Lock()
+# Le bot réfléchit pendant des secondes : ses processus à part (par worker uvicorn) laissent ce verrou aux parties.
+BOT = Reflexions(int(os.environ.get("COMBO_SOLVER_BOT_PROCESSUS", "2")))
+# Il apprend un deck la nuit, dans un processus de plus : ses secondes de duels contre lui-même.
+APPRENTISSAGE = Apprentissage(float(os.environ.get("COMBO_SOLVER_BOT_APPRENTISSAGE", "240")))
 
 Code = Annotated[int, Field(ge=1, le=0xFFFFFFFF)]
+LigneDeSavoir = Annotated[list[int | float | Annotated[str, Field(max_length=100)]], Field(max_length=8)]
+# Un duel entre deux joueurs répond aussi aux fenêtres de l'autre : le double d'une partie en solo.
+MAX_CHOIX_DUEL = 3000
 
 
 class LimitesGrapheDTO(BaseModel):
@@ -141,13 +154,22 @@ class TerrainDTO(BaseModel):
             tuple(self.cimetiere), tuple((b.code, b.face == "recto") for b in self.bannis), tuple(self.extraRecto))
 
 
+def _graine_sur_64_bits(graine: str) -> str:
+    if int(graine) >= 1 << 64:
+        raise ValueError("La graine doit tenir sur 64 bits.")
+    return graine
+
+
+# Entier 64 bits transmis en texte : JavaScript perd la précision au-delà de 2^53.
+Graine = Annotated[str, Field(pattern=r"^\d{1,20}$"), AfterValidator(_graine_sur_64_bits)]
+
+
 class PartieDTO(BaseModel):
     """Partie rejouée par le simulateur, commune à `/simulation/etat` et `/simulation/graphe`."""
     deck: list[Code] = Field(..., min_length=1, max_length=60)
     extra: list[Code] = Field(default_factory=list, max_length=15)
     main: list[Code] = Field(..., min_length=1, max_length=6)
-    # Entier 64 bits transmis en texte : JavaScript perd la précision au-delà de 2^53.
-    graine: str = Field(..., pattern=r"^\d{1,20}$")
+    graine: Graine
     # Absent, null ou sans aucune carte : le joueur 1 passe toujours, comme avant l'ajout de ce champ.
     adversaire: AdversaireDTO | None = None
     # Absent ou 1 : la partie s'arrête au début du tour 2, comme avant l'ajout de ce champ.
@@ -156,13 +178,6 @@ class PartieDTO(BaseModel):
     anciensNumeros: bool = False
     # Mode Endboard : terrain du joueur 1 posé au départ. Absent ou null : partie d'avant ce champ.
     terrain: TerrainDTO | None = None
-
-    @field_validator("graine")
-    @classmethod
-    def graine_sur_64_bits(cls, graine: str) -> str:
-        if int(graine) >= 1 << 64:
-            raise ValueError("La graine doit tenir sur 64 bits.")
-        return graine
 
     def partie(self) -> PartieSimulee:
         adverse = self.adversaire
@@ -182,6 +197,25 @@ class TerrainLigneDTO(PartieDTO):
     joueur: int = Field(0, ge=0, le=1)
 
 
+class BotDTO(PartieDTO):
+    """Décision que le bot doit prendre dans une partie contre une personne."""
+    adversaire: AdversaireDTO
+    choix: list[ChoixDTO] = Field(default_factory=list, max_length=1500)
+    camp: int = Field(..., ge=0, le=1)  # joueur du moteur tenu par le bot
+    niveau: Literal[tuple(NIVEAUX)]
+    # Cartes jouées dans la méta : le bot y puise celles qu'il imagine chez l'autre joueur, sans connaître son deck.
+    reserve: list[Code] = Field(..., min_length=1, max_length=3000)
+    # Ce que le bot a appris de son deck (`/simulation/bot/apprentissage`). Une ligne inconnue de cette version ne sert pas.
+    savoir: list[LigneDeSavoir] = Field(default_factory=list, max_length=ACTIONS_MAX)
+
+
+class DeckAApprendreDTO(BaseModel):
+    """Deck d'un bot, et cartes jouées dans la méta pour ce qu'il imagine chez l'autre joueur."""
+    deck: list[Code] = Field(..., min_length=40, max_length=60)
+    extra: list[Code] = Field(default_factory=list, max_length=15)
+    reserve: list[Code] = Field(..., min_length=1, max_length=3000)
+
+
 class CouvertureDTO(BaseModel):
     """Numéros des cartes de l'application : son catalogue entier tient sous ce plafond."""
     codes: list[Code] = Field(..., min_length=1, max_length=40_000)
@@ -199,6 +233,24 @@ class GrapheSimulationDTO(PartieDTO):
     joueur: int = Field(0, ge=0, le=1)
     lignes: list[LigneDTO] = Field(..., min_length=1, max_length=MAX_LIGNES)
     limites: LimitesGrapheDTO = Field(default_factory=LimitesGrapheDTO)
+
+
+class JoueurDuelDTO(BaseModel):
+    """Cartes d'un des deux joueurs ; sa main de départ fait partie de son deck."""
+    deck: list[Code] = Field(..., min_length=1, max_length=60)
+    extra: list[Code] = Field(default_factory=list, max_length=15)
+    main: list[Code] = Field(..., min_length=1, max_length=6)
+
+
+class DuelDTO(BaseModel):
+    """Duel entre deux joueurs, le premier commence. `choix` mêle leurs réponses, dans l'ordre où elles ont été jouées."""
+    joueurs: list[JoueurDuelDTO] = Field(..., min_length=2, max_length=2)
+    graine: Graine
+    choix: list[ChoixDTO] = Field(default_factory=list, max_length=MAX_CHOIX_DUEL)
+
+    def partie(self) -> PartieSimulee:
+        premier, second = ((tuple(j.deck), tuple(j.extra), tuple(j.main)) for j in self.joueurs)
+        return PartieSimulee(*premier, int(self.graine), Adversaire(*second), MAX_TOURS)
 
 
 def _choix(choix: list[ChoixDTO]) -> list[Choix]:
@@ -358,6 +410,69 @@ def etat_simulation(requete: SimulationDTO, x_solver_token: str = Header(default
     if resultat.pop("anciensNumeros"):
         del jouee_avec["numeros"]
     return {**resultat, "versions": jouee_avec}
+
+
+@app.post("/duel/etat")
+def etat_duel(requete: DuelDTO, x_solver_token: str = Header(default="")):
+    """Rejoue un duel entre deux joueurs et renvoie une vue par joueur, sans rien de caché de l'autre (`solver/duel.py`).
+
+    `serveur` est réservé à l'arbitre (backend) : il ne se transmet à aucun joueur.
+    """
+    verifier_jeton(x_solver_token)
+    partie = requete.partie()
+    try:
+        valider(partie)
+        debut = time.perf_counter()
+        with _verrou:
+            attente = time.perf_counter() - debut
+            resultat = etat_du_duel(engine(), partie, _choix(requete.choix))
+            donnees = donnees_du_moteur()
+        duree = time.perf_counter() - debut
+    except PartieInvalide as erreur:
+        raise HTTPException(status_code=400, detail=str(erreur)) from erreur
+    logger.info("Duel : %s choix, statut %s, %d ms (attente du moteur %d ms)",
+                resultat["serveur"]["choixAppliques"], resultat["statut"], duree * 1000, attente * 1000)
+    return {**resultat, "versions": versions(donnees)}
+
+
+@app.post("/simulation/bot")
+def coup_du_bot(requete: BotDTO, x_solver_token: str = Header(default="")):
+    """Coup du bot à la décision en cours, puis la suite qu'il prévoit : chaque choix porte l'empreinte de sa décision.
+
+    La suite se joue tant que la partie pose ces décisions-là ; sinon, redemander. 400 si la décision n'est pas au bot ou
+    si la partie ne se rejoue pas, 503 si aucun processus de réflexion ne répond à temps.
+    """
+    verifier_jeton(x_solver_token)
+    partie, choix = requete.partie(), _choix(requete.choix)
+    debut = time.perf_counter()
+    try:
+        valider(partie)
+        coup = BOT.demander(partie, choix, requete.camp, tuple(requete.reserve), requete.niveau,
+                            Savoir.lire(requete.savoir))
+    except (PartieInvalide, PositionInvalide) as erreur:
+        raise HTTPException(status_code=400, detail=str(erreur)) from erreur
+    except BotOccupe as erreur:
+        logger.warning("Bot : aucun coup à temps après %d ms", (time.perf_counter() - debut) * 1000)
+        raise HTTPException(status_code=503, detail=str(erreur)) from erreur
+    logger.info("Bot : niveau %s, %d choix rendus après %d, %d ms (attente d'un processus %d ms)", requete.niveau,
+                len(coup.choix), len(choix), (time.perf_counter() - debut) * 1000, coup.attente * 1000)
+    return {"choix": [{"indices": c.indices, "valeur": c.valeur, "empreinte": c.empreinte} for c in coup.choix]}
+
+
+@app.post("/simulation/bot/apprentissage")
+def apprendre_un_deck(requete: DeckAApprendreDTO, x_solver_token: str = Header(default="")):
+    """Le bot joue ce deck contre lui-même pendant plusieurs minutes et rend ce qu'il en retient (`savoir`), à renvoyer avec
+    chacun de ses coups. 503 si un autre deck est en cours : le backend les demande un par un, la nuit.
+    """
+    verifier_jeton(x_solver_token)
+    debut = time.perf_counter()
+    try:
+        savoir, duels = APPRENTISSAGE.apprendre(tuple(requete.deck), tuple(requete.extra), tuple(requete.reserve))
+    except BotOccupe as erreur:
+        logger.warning("Bot : aucun deck appris après %d ms", (time.perf_counter() - debut) * 1000)
+        raise HTTPException(status_code=503, detail=str(erreur)) from erreur
+    logger.info("Bot : deck appris en %d s (%d duels, %d préférences)", time.perf_counter() - debut, duels, len(savoir))
+    return {"savoir": savoir, "duels": duels}
 
 
 @app.post("/simulation/terrain")

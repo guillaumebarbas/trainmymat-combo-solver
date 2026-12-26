@@ -28,10 +28,15 @@ MSG_SELECT_SUM = 23
 MSG_SELECT_DISFIELD = 24
 MSG_SORT_CARD = 25
 MSG_SELECT_UNSELECT_CARD = 26
+MSG_CONFIRM_DECKTOP = 30
+MSG_CONFIRM_CARDS = 31
 MSG_SHUFFLE_DECK = 32
 MSG_SHUFFLE_HAND = 33
+MSG_SHUFFLE_SET_CARD = 36
+MSG_SHUFFLE_EXTRA = 39
 MSG_NEW_TURN = 40
 MSG_NEW_PHASE = 41
+MSG_CONFIRM_EXTRATOP = 42
 MSG_MOVE = 50
 MSG_POS_CHANGE = 53
 MSG_SET = 54
@@ -67,6 +72,8 @@ DECISIONS = {
 }
 
 HINT_SELECTMSG = 3
+# Déclarations d'un joueur (effet choisi, Type, Attribut, carte, nombre), annoncées à l'autre.
+HINT_OPSELECTED, HINT_RACE, HINT_ATTRIB, HINT_CODE, HINT_NUMBER = 4, 6, 7, 8, 9
 
 # Types de commande renvoyés à MSG_SELECT_IDLECMD : (index << 16) | type.
 IDLE_SUMMON, IDLE_SPSUMMON, IDLE_REPOS, IDLE_MSET, IDLE_SSET, IDLE_ACTIVATE, IDLE_TO_BP, IDLE_TO_EP = range(8)
@@ -338,7 +345,8 @@ def _shuffle_deck(m: Message, l: Lecteur):
 
 def _chaining(m: Message, l: Lecteur):
     code, loc = l.u32(), l.loc()
-    l.u8(), l.u8(), l.u32()
+    m.joueur = l.u8()  # camp qui active
+    l.u8(), l.u32()
     m.cartes = [CarteChoix(code, loc, l.u64())]
     m.extra["maillon"] = l.u32()
 
@@ -359,6 +367,12 @@ def _draw(m: Message, l: Lecteur):
 def _shuffle_hand(m: Message, l: Lecteur):
     m.joueur = l.u8()
     m.extra["codes"] = [l.u32() for _ in range(l.u32())]
+
+
+def _confirm(m: Message, l: Lecteur):
+    """Cartes montrées à `joueur` (CONFIRM_CARDS) ou dessus de son deck retourné pour tous (DECKTOP, EXTRATOP)."""
+    m.joueur = l.u8()
+    m.cartes = [CarteChoix(l.u32(), l.loc_courte()) for _ in range(l.u32())]
 
 
 _DECODEURS = {
@@ -408,6 +422,10 @@ _DECODEURS = {
     MSG_BECOME_TARGET: _target,
     MSG_DRAW: _draw,
     MSG_SHUFFLE_HAND: _shuffle_hand,
+    MSG_SHUFFLE_EXTRA: _shuffle_hand,
+    MSG_CONFIRM_CARDS: _confirm,
+    MSG_CONFIRM_DECKTOP: _confirm,
+    MSG_CONFIRM_EXTRATOP: _confirm,
 }
 
 

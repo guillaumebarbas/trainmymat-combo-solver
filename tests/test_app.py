@@ -3,6 +3,7 @@ import logging
 import re
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,8 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import app as service  # noqa: E402
+from solver.bot.processus import Apprentissage, BotOccupe  # noqa: E402
+from solver.bot.savoir import ACTIONS_MAX  # noqa: E402
 from solver.ocg import VENDOR  # noqa: E402
 
 JETON = {"X-Solver-Token": "secret"}
@@ -480,3 +483,103 @@ def test_l_endboard_d_une_ligne_qui_ne_se_rejoue_plus_renvoie_400(client):
     reponse = client.post("/simulation/terrain", json=requete, headers=JETON)
 
     assert reponse.status_code == 400
+
+
+ASH = 14558127
+DEFENSES = [ASH, 97268402, 10045474, 84749824, 22908820]  # Ash, Veiler, Impermanence, Avertissement, Sunrise
+DUEL_CONTRE_LE_BOT = {
+    **HERO, "deck": HERO["deck"] + HERO["deck"], "tours": 99, "camp": 0, "niveau": "facile", "reserve": DEFENSES,
+    "adversaire": {"deck": HERO["deck"] + HERO["deck"], "extra": HERO["extra"], "main": HERO["main"]}}
+
+
+def test_simulation_bot_exige_le_jeton_et_borne_la_demande(client):
+    assert client.post("/simulation/bot", json=DUEL_CONTRE_LE_BOT).status_code == 401
+    for champs in ({"niveau": "imbattable"}, {"camp": 2}, {"reserve": []}, {"reserve": [ASH] * 3001},
+                   {"choix": [{"indices": [0]}] * 1501}, {"adversaire": None}):
+        reponse = client.post("/simulation/bot", json={**DUEL_CONTRE_LE_BOT, **champs}, headers=JETON)
+        assert reponse.status_code == 422, champs
+
+
+@pytest.mark.skipif(not MOTEUR_DISPONIBLE, reason="Moteur non construit : lancer ./build_core.sh")
+def test_simulation_bot_refuse_la_decision_de_l_autre_joueur(client):
+    reponse = client.post("/simulation/bot", json={**DUEL_CONTRE_LE_BOT, "camp": 1}, headers=JETON)
+    assert reponse.status_code == 400
+
+
+@pytest.mark.skipif(not MOTEUR_DISPONIBLE, reason="Moteur non construit : lancer ./build_core.sh")
+def test_simulation_bot_rend_un_coup_que_la_partie_accepte(client, caplog):
+    with caplog.at_level(logging.INFO, "combo-solver"):
+        reponse = client.post("/simulation/bot", json=DUEL_CONTRE_LE_BOT, headers=JETON)
+    assert reponse.status_code == 200
+    choix = reponse.json()["choix"]
+    partie = {cle: DUEL_CONTRE_LE_BOT[cle] for cle in ("deck", "extra", "main", "graine", "tours", "adversaire")}
+    etat = client.post("/simulation/etat", json={**partie, "choix": choix[:1]}, headers=JETON).json()
+    assert (etat["choixAppliques"], etat["statut"]) == (1, "decision")
+    assert not any(str(code) in caplog.text for code in (*HERO["deck"], *DEFENSES)), "aucune carte dans les journaux"
+
+
+@pytest.mark.skipif(not MOTEUR_DISPONIBLE, reason="Moteur non construit : lancer ./build_core.sh")
+def test_une_reflexion_ne_prend_pas_le_verrou_des_parties(client):
+    with service._verrou:  # une autre partie occupe le moteur de ce processus
+        reponse = client.post("/simulation/bot", json=DUEL_CONTRE_LE_BOT, headers=JETON)
+    assert reponse.status_code == 200
+
+
+def test_un_bot_occupe_le_dit_sans_faire_attendre(client, monkeypatch):
+    def occupe(*_args):
+        raise BotOccupe()
+    monkeypatch.setattr(service.BOT, "demander", occupe)
+    assert client.post("/simulation/bot", json=DUEL_CONTRE_LE_BOT, headers=JETON).status_code == 503
+
+
+DECK_A_APPRENDRE = {"deck": HERO["deck"] * 7, "extra": HERO["extra"], "reserve": DEFENSES}
+
+
+def test_apprendre_demande_le_jeton_et_borne_ses_entrees(client):
+    route = "/simulation/bot/apprentissage"
+    assert client.post(route, json=DECK_A_APPRENDRE).status_code == 401
+    for champs in ({"deck": HERO["deck"]}, {"deck": [STRATOS] * 61}, {"extra": [22908820] * 16}, {"reserve": []},
+                   {"reserve": [ASH] * 3001}):
+        assert client.post(route, json={**DECK_A_APPRENDRE, **champs}, headers=JETON).status_code == 422, champs
+    for savoir in ([[0, "attaque", STRATOS, 0, 1]] * (ACTIONS_MAX + 1), [[0] * 9], [[0, "a" * 200, STRATOS, 0, 1]]):
+        assert client.post("/simulation/bot", json={**DUEL_CONTRE_LE_BOT, "savoir": savoir}, headers=JETON).status_code == 422
+
+
+@pytest.mark.skipif(not MOTEUR_DISPONIBLE, reason="Moteur non construit : lancer ./build_core.sh")
+def test_un_deck_appris_se_joue_avec_son_savoir(client, monkeypatch, caplog):
+    monkeypatch.setattr(service, "APPRENTISSAGE", Apprentissage(secondes=0.1))
+    with caplog.at_level(logging.INFO, "combo-solver"):
+        reponse = client.post("/simulation/bot/apprentissage", json=DECK_A_APPRENDRE, headers=JETON)
+    assert reponse.status_code == 200 and reponse.json()["savoir"]
+    assert not any(str(code) in caplog.text for code in (*HERO["deck"], *DEFENSES)), "aucune carte dans les journaux"
+
+    # Le savoir d'une autre version du moteur ne gêne pas : le deck se joue comme s'il n'était pas appris.
+    for savoir in (reponse.json()["savoir"], [["format", "disparu"], [1, 2, 3, 4, 5]]):
+        coup = client.post("/simulation/bot", json={**DUEL_CONTRE_LE_BOT, "savoir": savoir}, headers=JETON)
+        assert coup.status_code == 200 and coup.json()["choix"]
+
+
+@pytest.mark.skipif(not MOTEUR_DISPONIBLE, reason="Moteur non construit : lancer ./build_core.sh")
+def test_un_apprentissage_ne_prend_pas_la_place_d_un_coup(client, monkeypatch):
+    """Deux decks ne s'apprennent pas ensemble, mais une personne reçoit toujours le coup du bot."""
+    monkeypatch.setattr(service, "APPRENTISSAGE", Apprentissage(secondes=6))
+    reponses = []
+    apprendre = threading.Thread(target=lambda: reponses.append(
+        client.post("/simulation/bot/apprentissage", json=DECK_A_APPRENDRE, headers=JETON).status_code))
+    apprendre.start()
+    while not service.APPRENTISSAGE.en_cours:
+        time.sleep(0.01)
+
+    assert client.post("/simulation/bot/apprentissage", json=DECK_A_APPRENDRE, headers=JETON).status_code == 503
+    assert client.post("/simulation/bot", json=DUEL_CONTRE_LE_BOT, headers=JETON).status_code == 200
+    assert not reponses, "le coup n'a pas attendu la fin de l'apprentissage"
+    apprendre.join()
+    assert reponses == [200]
+
+
+@pytest.mark.skipif(not MOTEUR_DISPONIBLE, reason="Moteur non construit : lancer ./build_core.sh")
+def test_un_apprentissage_trop_long_est_arrete(client, monkeypatch):
+    """Le back n'attend pas au-delà de son délai : un deck qui n'en finit pas est abandonné, le suivant peut commencer."""
+    monkeypatch.setattr(service, "APPRENTISSAGE", Apprentissage(secondes=60, arret=0.5))
+    assert client.post("/simulation/bot/apprentissage", json=DECK_A_APPRENDRE, headers=JETON).status_code == 503
+    assert not service.APPRENTISSAGE.en_cours

@@ -483,6 +483,12 @@ class Engine:
         return duel
 
 
+# Table Lua d'une carte, telle que le moteur la prépare avant d'exécuter son script ; sur une ligne, pour garder les
+# numéros de ligne du script dans les messages d'erreur.
+CLASSE_DE_CARTE = ("self_code=%d self_table=setmetatable({__tostring=Debug.CardToStringWrapper},Card) "
+                   'self_table.__index=self_table _G["c"..self_code]=self_table ')
+
+
 class ErreurScript(RuntimeError):
     """Script exécuté par le service refusé par le moteur (erreur Lua)."""
 
@@ -517,6 +523,22 @@ class Duel:
         if erreurs or not charge:
             raise ErreurScript(erreurs[0] if erreurs else f"Script {nom} refusé par le moteur.")
         return sortie
+
+    def precharger(self, codes: Iterable[int]):
+        """Charge d'avance les scripts de cartes absentes du duel, sans rien changer à la partie.
+
+        Même préparation que `interpreter::load_card_script`, que le moteur saute ensuite pour ces cartes. Une copie du
+        processus (`fork`) les trouve alors prêts au lieu de les relire à chaque fois.
+        """
+        codes = list(dict.fromkeys(codes))
+        absents = self.executer(f"for _,c in ipairs{{{','.join(map(str, codes))}}} do "
+                                'if not rawget(_G,"c"..c) then Debug.Message(c) end end')
+        numeros = self.engine._numeros_du_duel(self.identifiant)
+        for code in map(int, absents):
+            contenu = self.engine._script(f"c{code}.lua", numeros) or b""
+            contenu = (CLASSE_DE_CARTE % code).encode() + contenu
+            self.lib.OCG_LoadScript(self.pointeur, contenu, len(contenu), f"c{code}.lua".encode())
+        self.executer("self_table=nil self_code=nil")
 
     def avancer(self) -> tuple[int, list[bytes]]:
         """Fait tourner le moteur jusqu'à une attente ou la fin ; renvoie les messages."""

@@ -7,7 +7,7 @@ et les scripts de cartes Project Ignis, tous deux sous **AGPL-3.0** : le service
 (`LICENSE`, `NOTICE.md`) et son code doit rester publiable. Le front et le backend ne l'appellent
 qu'en HTTP/JSON : ne jamais lier ce moteur ni ces scripts au backend Java ou à l'application.
 
-Quatre usages :
+Usages :
 
 - `POST /generer` — graphe TrainMyMat à partir d'un deck et d'une main : rejeu déterministe du duel
   (`solver/simulation.py`) → exploration bornée avec fusion des états équivalents
@@ -53,6 +53,43 @@ Quatre usages :
   ligne et `joueur` de son auteur. Rejoue jusqu'à la fin du premier tour de l'auteur (ou la fin de la ligne) et rend
   `terrain` (format ci-dessus, posable tel quel) et `camp` (`deck` restant main comprise, `extra` face verso, `main`,
   au format d'`adversaire`), sans les cartes de l'autre joueur. 400 si la ligne ne se rejoue plus jusque-là.
+- `POST /duel/etat` — duel entre deux joueurs (`solver/duel.py`) : `joueurs` (deux camps `deck`, `extra`, `main`, le
+  premier commence), `graine`, `choix` (≤ 3000, mêlés dans l'ordre joué). Même rejeu que `/simulation/etat`, rendu en
+  `etapes` depuis le dernier choix ; `vues[p]` est ce que voit le joueur `p` : `tour`, `phase`, `plateau`, `evenements`
+  nouveaux, puis `decision` (sans empreinte) ou `attente: true`. Une carte cachée garde sa place avec le code 0, sans
+  rang dans le deck, ni dans la main et l'Extra Deck de l'autre. Une étape `fenetreVide` marque un moment où `joueur`
+  n'avait rien à répondre : le backend la montre comme une vraie attente, sinon passer aussitôt dirait que l'autre n'a
+  pas de réponse. `serveur` (camp qui répond, empreinte, `reponse` : il répond à l'autre, vainqueur, motif) est réservé
+  au backend.
+  Les vues se bâtissent à partir de listes de champs autorisés : un champ ajouté au simulateur n'y entre que s'il est
+  inscrit dans `solver/duel.py`, avec un test de `tests/test_duel.py`.
+- `POST /simulation/bot` — coup du bot du mode « vs Bot » (`solver/bot/`) : même partie que `/simulation/etat`, `choix`
+  déjà joués, `camp` (joueur du moteur tenu par le bot), `niveau` (`facile`, `normal`, `difficile`), `reserve` (cartes
+  jouées dans la méta, ≤ 3000 : ce qu'il imagine dans les zones cachées) et `savoir` facultatif (≤ 1200 lignes : ce qu'il
+  a appris de son deck ; une ligne inconnue est ignorée). Rend `choix` : son coup, puis la suite qu'il
+  prévoit, chacun avec l'empreinte de sa décision ; on joue la suite tant que les décisions correspondent, sinon on
+  redemande. 400 si la décision n'est pas à lui ou si la partie ne se rejoue pas, 503 si aucun processus ne répond à
+  temps (4,5 s, attente comprise).
+  La réflexion tourne dans des processus à part (`solver/bot/processus.py`, `COMBO_SOLVER_BOT_PROCESSUS` par worker) et
+  ne prend jamais `_verrou` : ne pas la ramener dans un worker, elle ferait attendre toutes les parties.
+  Le bot ne lit que ce qu'un joueur verrait : `solver/bot/position.py` retire au hasard les cartes cachées avant chaque
+  essai et range les options sans l'ordre du moteur. Les cartes du deck citées par l'effet en cours gardent leur place :
+  le moteur en tient une, et la réécrire fausse l'essai ou fait planter ocgcore. Toute information ajoutée passe par ce
+  module, avec un test « même coup quand le caché change » (`tests/test_bot.py`).
+  Ce qu'un niveau ajoute à la recherche de base (`Apports`) : les interruptions du terrain, lues dans le script des
+  cartes (`interruptions.py`), le savoir du deck (`savoir.py`), les réponses imaginées (l'autre camp répond une fois
+  pendant que le bot départage ses meilleures suites), les attaques choisies d'après l'ATK et la DEF visibles
+  (`combat.py`), les manches (les réponses les moins bonnes s'arrêtent tôt) et `ensemble` (essais menés en même temps,
+  rendus dans l'ordre demandé pour que le coup reste le même d'une fois sur l'autre). Il change aussi deux réglages de
+  cette recherche : `variation` et `finir`.
+  Réglages des niveaux : `solver/bot/niveaux.py` seulement ; après un changement, refaire `outils/mesurer_bot.py`
+  (niveaux entre eux, `avant` pour le bot sans apport) et `outils/mesurer_charge.py` (temps de réponse des autres
+  parties).
+- `POST /simulation/bot/apprentissage` — ce que le bot retient d'un deck : `deck` (40 à 60), `extra` et `reserve`, comme
+  ci-dessus. Il le joue contre lui-même (`solver/bot/apprentissage.py`) pendant `COMBO_SOLVER_BOT_APPRENTISSAGE` secondes
+  et rend `savoir`, à renvoyer tel quel avec chaque coup : le service n'en garde rien. Un deck à la fois par worker, dans
+  un processus lancé pour lui, en priorité basse ; 503 s'il y en a déjà un, ou après 285 s. Le backend l'appelle la nuit.
+  `outils/apprendre_decks.py` fait la même chose sur un fichier de decks, pour mesurer.
 - `POST /simulation/graphe` — graphe TrainMyMat tiré des lignes d'un arbre de simulation
   (`solver/graphe_simulation.py`) : même partie que `/simulation/etat` (deck, main, graine,
   `adversaire`, `tours`), `joueur` (0, ou 1 quand l'utilisateur joue en second), `titre` et

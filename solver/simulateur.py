@@ -671,7 +671,7 @@ class _Rejeu:
                     if self.tours > self.dernier_tour:
                         return self._resultat("fin", raison="fin-de-tour")
                 if message.type == M.MSG_WIN:
-                    return self._resultat("fin", raison="victoire" if message.joueur == 0 else "defaite")
+                    return self._fin_de_duel(message)
                 if message.type == M.MSG_HINT and message.extra.get("type") == M.HINT_SELECTMSG:
                     self.indice[message.joueur] = message.extra["donnee"]
                 evenement = self._evenement(message)
@@ -686,6 +686,7 @@ class _Rejeu:
                 return self._resultat("fin")
             auto = _reponse_automatique(decision, self.joueurs)
             if auto is not None:
+                self._avant_reponse_automatique(decision)
                 self.duel.repondre(auto)
                 continue
             if decision.joueur not in self.joueurs:
@@ -714,6 +715,12 @@ class _Rejeu:
                 self.indice[decision.joueur] = 0
                 continue
             return self._resultat("decision", self._vue_decision(decision, vue))
+
+    def _avant_reponse_automatique(self, decision: M.Message):
+        """Rien en Solo ; le duel y repère les fenêtres de réponse vides (`duel.py`)."""
+
+    def _fin_de_duel(self, message: M.Message) -> dict:
+        return self._resultat("fin", raison="victoire" if message.joueur == 0 else "defaite")
 
     def _vue_decision(self, decision: M.Message, vue: _Decision) -> dict:
         resultat = {
