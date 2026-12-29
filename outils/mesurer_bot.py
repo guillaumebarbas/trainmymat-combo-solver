@@ -8,9 +8,12 @@ niveaux : la chance du tirage profite autant à l'un qu'à l'autre. Garder des g
 pour la mesure finale. Les données de cartes sont celles du service (`COMBO_SOLVER_CARTES_DOSSIER`), à défaut celles de
 `vendor/`.
 
-Une paire nomme des niveaux du bot, ou `avant` : Difficile tel qu'il jouait avant ses apports, au même temps de réflexion.
-`avant+savoir` ne lui ajoute que cet apport, réglé comme en Difficile ; `avant+interruptions=2` essaie un autre réglage.
-L'API ne connaît pas ces noms.
+Une paire nomme des niveaux du bot, ou l'une de ces références, au temps de réflexion de Difficile :
+- `avant` : le bot sans apport ;
+- `actuel` : Difficile quand il posait encore ses handtraps au premier tour et ne comptait pas les verrous. Il joue avec
+  `ancien_savoir`, ce que le deck avait appris alors, s'il est dans le fichier.
+`avant+savoir` n'ajoute que cet apport, réglé comme en Difficile ; `difficile+verrous=2` essaie un autre réglage. L'API
+ne connaît pas ces noms.
 """
 
 import argparse
@@ -30,7 +33,10 @@ from solver.bot.savoir import Savoir
 from solver.cartes import donnees_du_service
 from solver.simulateur import MAX_TOURS, Adversaire, PartieSimulee
 
-AVANT = Niveau("avant", tour=Effort(secondes=3.5, essais=2000), reponse=Effort(secondes=1.2, essais=200))
+AVANT = Niveau("avant", tour=Effort(secondes=3.5, essais=2000), reponse=Effort(secondes=1.2, essais=200),
+               apports=Apports(garder_handtraps=False))
+ACTUEL = replace(AVANT, nom="actuel", apports=replace(NIVEAUX["difficile"].apports, verrous=0, garder_handtraps=False))
+REFERENCES = {reference.nom: reference for reference in (AVANT, ACTUEL)}
 APPORTS = tuple(Apports.__dataclass_fields__)
 
 
@@ -45,12 +51,13 @@ class Duel:
 
 
 def niveau(nom: str, temps: float = 1) -> Niveau:
-    """Niveau du bot, ou la référence `avant` avec les apports nommés après des `+`."""
+    """Niveau du bot ou référence, avec les apports nommés après des `+`."""
     base, *ajouts = nom.split("+")
+    connus = NIVEAUX | REFERENCES
     reglages = dict(ajout.partition("=")[::2] for ajout in ajouts)
-    if base not in (*NIVEAUX, AVANT.nom) or not set(reglages) <= set(APPORTS):
-        raise argparse.ArgumentTypeError(f"{nom} : attendu {', '.join(NIVEAUX)} ou avant[+{'][+'.join(APPORTS)}]")
-    lu = NIVEAUX.get(base, AVANT)
+    if base not in connus or not set(reglages) <= set(APPORTS):
+        raise argparse.ArgumentTypeError(f"{nom} : attendu {', '.join(connus)}, puis [+{'][+'.join(APPORTS)}]")
+    lu = connus[base]
     apports = replace(lu.apports, **{apport: float(valeur) if valeur else getattr(NIVEAUX["difficile"].apports, apport)
                                      for apport, valeur in reglages.items()})
     return replace(lu, nom=nom, apports=apports, tour=_au_prorata(lu.tour, temps), reponse=_au_prorata(lu.reponse, temps))
@@ -74,10 +81,16 @@ def tirer(decks: list[dict], paire: tuple[str, str], duels: int, graine: int, te
         partie = PartieSimulee(
             deck=tuple(premier["main"]), extra=tuple(premier["extra"]), main=mains[0], graine=alea.getrandbits(32),
             tours=MAX_TOURS, adversaire=Adversaire(tuple(second["main"]), tuple(second["extra"]), mains[1]))
-        savoirs = premier.get("savoir", []), second.get("savoir", [])
-        tirages += [Duel(partie, (premier["name"], second["name"]), niveaux, reserve, temps, savoirs)
+        tirages += [Duel(partie, (premier["name"], second["name"]), niveaux, reserve, temps,
+                         tuple(_savoir(deck, nom) for deck, nom in zip((premier, second), niveaux)))
                     for niveaux in (paire, paire[::-1])]
     return tirages[:duels]
+
+
+def _savoir(deck: dict, nom: str) -> list:
+    """Ce que ce niveau a appris du deck : l'ancien savoir pour `actuel`."""
+    ancien = nom.split("+")[0] == ACTUEL.nom
+    return deck.get("ancien_savoir" if ancien else "savoir") or []
 
 
 def jouer(duel: Duel) -> Bilan:

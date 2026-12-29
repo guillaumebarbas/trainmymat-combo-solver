@@ -542,7 +542,18 @@ def test_apprendre_demande_le_jeton_et_borne_ses_entrees(client):
                    {"reserve": [ASH] * 3001}):
         assert client.post(route, json={**DECK_A_APPRENDRE, **champs}, headers=JETON).status_code == 422, champs
     for savoir in ([[0, "attaque", STRATOS, 0, 1]] * (ACTIONS_MAX + 1), [[0] * 9], [[0, "a" * 200, STRATOS, 0, 1]]):
-        assert client.post("/simulation/bot", json={**DUEL_CONTRE_LE_BOT, "savoir": savoir}, headers=JETON).status_code == 422
+        for chemin, corps in (("/simulation/bot", DUEL_CONTRE_LE_BOT), (route, DECK_A_APPRENDRE)):
+            assert client.post(chemin, json={**corps, "savoir": savoir}, headers=JETON).status_code == 422, chemin
+
+
+def test_la_version_du_jeu_du_bot_est_annoncee(client, monkeypatch):
+    """Le backend réapprend un deck quand ce numéro n'est plus celui de son savoir."""
+    monkeypatch.setattr(service.APPRENTISSAGE, "apprendre", lambda *_: ([[0, "attaque", STRATOS, 0, 1]], 3))
+    annoncee = client.get("/version").json()["versionBot"]
+    assert annoncee >= 1
+    assert client.post("/simulation/bot/apprentissage", json=DECK_A_APPRENDRE, headers=JETON).json()["versionBot"] == annoncee
+    # Hors des versions gardées avec un replay : un bot qui change ne demande pas de les revérifier.
+    assert "versionBot" not in service.versions()
 
 
 @pytest.mark.skipif(not MOTEUR_DISPONIBLE, reason="Moteur non construit : lancer ./build_core.sh")
@@ -557,6 +568,14 @@ def test_un_deck_appris_se_joue_avec_son_savoir(client, monkeypatch, caplog):
     for savoir in (reponse.json()["savoir"], [["format", "disparu"], [1, 2, 3, 4, 5]]):
         coup = client.post("/simulation/bot", json={**DUEL_CONTRE_LE_BOT, "savoir": savoir}, headers=JETON)
         assert coup.status_code == 200 and coup.json()["choix"]
+
+
+@pytest.mark.skipif(not MOTEUR_DISPONIBLE, reason="Moteur non construit : lancer ./build_core.sh")
+def test_un_deck_se_reapprend_a_partir_de_ce_qui_en_etait_su(client, monkeypatch):
+    monkeypatch.setattr(service, "APPRENTISSAGE", Apprentissage(secondes=0))
+    su = [[0, "attaque", STRATOS, 0, 2.5]]
+    reponse = client.post("/simulation/bot/apprentissage", json={**DECK_A_APPRENDRE, "savoir": su}, headers=JETON)
+    assert (reponse.json()["savoir"], reponse.json()["duels"]) == (su, 0)
 
 
 @pytest.mark.skipif(not MOTEUR_DISPONIBLE, reason="Moteur non construit : lancer ./build_core.sh")

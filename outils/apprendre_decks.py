@@ -13,12 +13,14 @@ from pathlib import Path
 
 from outils.mesurer_bot import reserve_des
 from solver.bot.apprentissage import apprendre
+from solver.bot.savoir import Savoir
 from solver.cartes import donnees_du_service
 
 
 def deck_appris(reserve: tuple[int, ...], secondes: float, graine: int, deck: dict) -> dict:
     moteur = donnees_du_service().actives().moteur()
-    savoir, duels = apprendre(moteur, tuple(deck["main"]), tuple(deck["extra"]), reserve, secondes, graine)
+    savoir, duels = apprendre(moteur, tuple(deck["main"]), tuple(deck["extra"]), reserve, secondes, graine,
+                               su=Savoir.lire(deck.get("savoir") or ()))
     lignes = savoir.ecrire()
     print(f"{deck['name']} : {duels} duels, {len(lignes)} préférences", flush=True)
     return {**deck, "savoir": lignes}

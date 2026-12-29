@@ -8,7 +8,7 @@ réponses, « passer » compris, en imaginant plusieurs fois la fin du tour.
 import random
 import time
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from functools import partial
 from itertools import combinations, islice
@@ -29,13 +29,14 @@ POIDS = {"activation": 6, "invocation-speciale": 6, "invocation-normale": 5, "at
          "poser-monstre": 1, "changer-position": 0.3, "phase-de-combat": 1.5, "oui": 3, "retirer": 0.1,
          "annuler": 0.2}
 REVENIR = ("retirer", "annuler")  # défaire son dernier choix : le bot tournerait en rond
+INVOQUER_UNE_HANDTRAP = 0.02  # au premier tour : elle peut servir de matériel, mais un tour sans elle s'essaie souvent
 REPONDRE = 0.5  # chances d'activer une carte à une fenêtre de chaîne, dans une suite au hasard
 ASH_BLOSSOM = 14558127  # carte déclarée à défaut d'une autre : la plus jouée
 LIMITE_CHOIX = 200  # par essai : un tour de combo en compte une centaine
 COUT_D_UN_CHOIX = 0.02  # à terrain égal, la suite la plus courte
 PART_EXPLORATION = 0.75  # le reste du temps sert à rejouer les meilleures suites avec d'autres cartes cachées
 MEILLEURES = 6
-PROCHES = 3  # parmi les suites à confirmer, celles qui peuvent commencer par le même coup
+PROCHES = 3  # parmi les suites à confirmer, celles qui peuvent avoir le même début
 CANDIDATS = 12
 SOMMES_ESSAYEES = 3000
 DELAI_DE_REPLI = 0.4  # secondes pour trouver un coup permis quand la recherche n'a rien donné
@@ -59,11 +60,13 @@ class Effort:
 class Apports:
     """Ce qu'un niveau ajoute ou change à la recherche de base. Chacun se mesure seul (`outils/mesurer_bot.py`)."""
     interruptions: float = 0  # points d'une carte du bot qui peut annuler un coup de l'autre camp (`evaluation.py`)
+    verrous: float = 0  # points d'une carte du bot qui interdit à l'autre camp d'activer (`evaluation.py`)
     savoir: float = 0  # part de ce que le bot a appris de son deck qui guide ses essais (`savoir.py`)
     reponses: float = 0  # poids, dans la note finale d'une suite, des essais où l'autre camp y répond une fois
     variation: float = 0.8  # part des essais qui repartent du début d'une bonne suite
     finir: float = 0.8  # chances de finir le tour dans une suite au hasard, à côté de celles de `POIDS`
     manches: bool = False  # en répondant, la moins bonne moitié des réponses s'arrête à chaque manche
+    garder_handtraps: bool = True  # au premier tour du duel, il ne les laisse pas sur le terrain ; à couper pour mesurer
     combat: float = 0  # part des attaques d'une suite au hasard choisies d'après l'ATK et la DEF visibles (`combat.py`)
     ensemble: int = 1  # essais menés en même temps, chacun sur un cœur libre
 
@@ -104,7 +107,7 @@ class _Recherche:
         self.savoir = savoir if apports.savoir else None
         self.debut, self.essais = effort.horloge(), 0
         self.ripostes: dict[int, float] = {}  # cartes de la méta qui interrompent depuis la main, avec leur force
-        if apports.interruptions or apports.reponses:
+        if apports.interruptions or apports.verrous or apports.reponses:
             lues = interruptions(position.engine)
             lues.lire(position.cartes_connues())
             self.ripostes = {code: force for code in position.reserve.main if (force := lues.force(code, LOCATION_HAND, 0))}
@@ -226,14 +229,15 @@ def _jouer_le_tour(decision: Decision, coups: tuple[CoupPrevu, ...], alea: rando
             coup = _combattre(decision, attaquant, essai, alea, apports.finir) if apports.combat and alea.random() < apports.combat else None
         if coup is None:
             chances = savoir.chances(decision, carte, apports.savoir) if savoir and decision.joueur == essai.camp else None
-            coup = au_hasard(decision, alea, chances, apports.finir)
+            coup = au_hasard(decision, alea, chances, apports.finir, retenue(decision, essai, apports))
         attaquant = _attaquant(decision, coup)
         if decision.joueur == essai.camp:
             joues.append(coup)
             carte = carte_qui_agit(decision, coup.indices, carte)
         essai.repondre(decision, coup.indices, coup.valeur)
         decision = essai.suivante()
-    return Suite(noter(essai, apports.interruptions) - COUT_D_UN_CHOIX * len(joues), tuple(joues))
+    note = noter(essai, apports.interruptions, apports.verrous, premier_tour=apports.garder_handtraps and tour == 1)
+    return Suite(note - COUT_D_UN_CHOIX * len(joues), tuple(joues))
 
 
 def _attaquant(decision: Decision, coup: CoupPrevu) -> int | None:
@@ -275,15 +279,29 @@ def _riposter(decision: Decision, essai: Deroulement, alea: random.Random) -> Co
     return CoupPrevu(decision.cle, (alea.choices(range(len(forces)), forces)[0],))
 
 
+def retenue(decision: Decision, deroulement: Deroulement, apports: Apports) -> dict[int, float]:
+    """Options que le bot tire moins, avec ce qui reste de leurs chances : au premier tour du duel, une handtrap se garde en
+    main. Il ne la pose jamais et l'invoque rarement."""
+    if not apports.garder_handtraps or deroulement.tour != 1 or decision.type != "commande":
+        return {}
+    lues, retenues = interruptions(deroulement.duel.engine), {}
+    for rang, (action, code) in enumerate(option[:2] for option in decision.options):
+        if action == "poser-monstre" and lues.handtrap(code):
+            retenues[rang] = 0
+        elif action == "invocation-normale" and lues.perdue_sur_le_terrain(code):
+            retenues[rang] = INVOQUER_UNE_HANDTRAP
+    return retenues
+
+
 def au_hasard(decision: Decision, alea: random.Random, chances: list[float] | None = None,
-              finir: float = Apports.finir) -> CoupPrevu:
+              finir: float = Apports.finir, retenues: Mapping[int, float] = {}) -> CoupPrevu:
     """Choix permis tiré au hasard, les actions utiles plus souvent que les autres ; `chances` favorise celles qui sont apprises."""
     if decision.type in VALEUR_LIBRE:
         return CoupPrevu(decision.cle, (), ASH_BLOSSOM)
     if decision.type == "somme":
         return CoupPrevu(decision.cle, _somme(decision, _dans_le_desordre(decision, alea, chances)))
     if decision.type not in MULTIPLES:
-        return CoupPrevu(decision.cle, (alea.choices(range(len(decision.options)), poids(decision, chances, finir))[0],))
+        return CoupPrevu(decision.cle, (alea.choices(range(len(decision.options)), poids(decision, chances, finir, retenues))[0],))
     nombre = min(alea.randint(max(1, decision.min), max(1, decision.max)), len(decision.options)) if decision.max else 0
     return CoupPrevu(decision.cle, tuple(_dans_le_desordre(decision, alea, chances, nombre)))
 
@@ -296,10 +314,14 @@ def _dans_le_desordre(decision: Decision, alea: random.Random, chances: list[flo
     return sorted(options, key=lambda rang: alea.expovariate(chances[rang]))[:nombre]
 
 
-def poids(decision: Decision, chances: list[float] | None = None, finir: float = Apports.finir) -> list[float]:
-    """Chances de chaque option dans une suite au hasard : celles de départ, multipliées par ce qui est appris."""
+def poids(decision: Decision, chances: list[float] | None = None, finir: float = Apports.finir,
+          retenues: Mapping[int, float] = {}) -> list[float]:
+    """Chances de chaque option dans une suite au hasard : celles de départ, multipliées par ce qui est appris, puis par
+    `retenues`, sauf si aucune option n'y survit."""
     depart = _poids(decision, finir)
-    return [base * appris for base, appris in zip(depart, chances)] if chances else depart
+    tous = [base * appris for base, appris in zip(depart, chances)] if chances else depart
+    restantes = [chance * retenues.get(rang, 1) for rang, chance in enumerate(tous)]
+    return restantes if any(restantes) else tous
 
 
 def _poids(decision: Decision, finir: float) -> list[float]:

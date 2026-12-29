@@ -19,7 +19,7 @@ from solver import amont
 from solver.bot.niveaux import NIVEAUX
 from solver.bot.position import PositionInvalide
 from solver.bot.processus import Apprentissage, BotOccupe, Reflexions
-from solver.bot.savoir import ACTIONS_MAX, Savoir
+from solver.bot.savoir import ACTIONS_MAX, VERSION_DU_BOT, Savoir
 from solver.cartes import Donnees, MiseAJourImpossible, dernier_commit, donnees_du_service
 from solver.duel import etat_du_duel
 from solver.numeros import couverture
@@ -214,6 +214,8 @@ class DeckAApprendreDTO(BaseModel):
     deck: list[Code] = Field(..., min_length=40, max_length=60)
     extra: list[Code] = Field(default_factory=list, max_length=15)
     reserve: list[Code] = Field(..., min_length=1, max_length=3000)
+    # Ce qu'il savait déjà du deck, s'il l'a appris avec une autre façon de jouer : il part de là.
+    savoir: list[LigneDeSavoir] = Field(default_factory=list, max_length=ACTIONS_MAX)
 
 
 class CouvertureDTO(BaseModel):
@@ -317,7 +319,7 @@ def health():
 
 @app.get("/version")
 def version():
-    return versions()
+    return {**versions(), "versionBot": VERSION_DU_BOT}
 
 
 @app.post("/cartes/mettre-a-jour")
@@ -462,17 +464,19 @@ def coup_du_bot(requete: BotDTO, x_solver_token: str = Header(default="")):
 @app.post("/simulation/bot/apprentissage")
 def apprendre_un_deck(requete: DeckAApprendreDTO, x_solver_token: str = Header(default="")):
     """Le bot joue ce deck contre lui-même pendant plusieurs minutes et rend ce qu'il en retient (`savoir`), à renvoyer avec
-    chacun de ses coups. 503 si un autre deck est en cours : le backend les demande un par un, la nuit.
+    chacun de ses coups, et la façon de jouer du bot (`versionBot`, comme `GET /version`). 503 si un autre deck est en
+    cours : le backend les demande un par un, la nuit.
     """
     verifier_jeton(x_solver_token)
     debut = time.perf_counter()
     try:
-        savoir, duels = APPRENTISSAGE.apprendre(tuple(requete.deck), tuple(requete.extra), tuple(requete.reserve))
+        savoir, duels = APPRENTISSAGE.apprendre(tuple(requete.deck), tuple(requete.extra), tuple(requete.reserve),
+                                                Savoir.lire(requete.savoir))
     except BotOccupe as erreur:
         logger.warning("Bot : aucun deck appris après %d ms", (time.perf_counter() - debut) * 1000)
         raise HTTPException(status_code=503, detail=str(erreur)) from erreur
     logger.info("Bot : deck appris en %d s (%d duels, %d préférences)", time.perf_counter() - debut, duels, len(savoir))
-    return {"savoir": savoir, "duels": duels}
+    return {"savoir": savoir, "duels": duels, "versionBot": VERSION_DU_BOT}
 
 
 @app.post("/simulation/terrain")

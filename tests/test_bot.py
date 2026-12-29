@@ -5,6 +5,7 @@ import os
 import random
 import sys
 import time
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
 from multiprocessing import get_context
@@ -16,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from solver.bot.apprentissage import ELEVE, apprendre  # noqa: E402
 from solver.bot.arene import duel_de_bots  # noqa: E402
-from solver.bot.niveaux import NIVEAUX, Niveau, reflechir  # noqa: E402
+from solver.bot.niveaux import NIVEAUX, Niveau, prevoir, reflechir  # noqa: E402
 from solver.bot.evaluation import noter  # noqa: E402
 from solver.bot.position import Deroulement, position_du_bot  # noqa: E402
 from solver.bot.processus import PRIORITE, ceder_le_processeur  # noqa: E402
@@ -31,7 +32,8 @@ STRATOS, LIQUID, POLY, SHADOW_MIST, BLAZEMAN, MALICIOUS, MASK_CHANGE, NEOS, HONE
 SUNRISE, DARK_LAW, LINKURIBOH, GOBELIN, MARSHMALLON = 22908820, 58481572, 41999284, 70368879, 31305911
 ASH, VEILER, NIBIRU, OGRE, TYPHON, IMPERM, AVERTISSEMENT, FORCE_MIROIR = (
     14558127, 97268402, 27204311, 59438930, 5318639, 10045474, 84749824, 44095762)
-BARONNE, LITTLE_KNIGHT = 84815190, 29301450
+BARONNE, LITTLE_KNIGHT, FUWALOS = 84815190, 29301450, 42141493
+SHATRANGA, REXTERM, UTOPIA_ECLAIR, FUSEE, FRAGRANCE = 42410161, 92798873, 56832966, 79850798, 58921041
 TOUR_GUIDE, SANGAN, MO_YE, GARDIEN = 10802915, 26202165, 20001443, 91152256
 LIOS, PONT_EVOLUTIF, BRANDED_OPENING, ALUBER, IRON_HANS, IRON_KNIGHT = (
     15171722, 93504463, 36637374, 62962630, 41916534, 73405179)
@@ -394,6 +396,44 @@ def test_une_interruption_gardee_ne_vaut_rien_a_la_fin_du_tour_adverse(engine):
     assert notes[0] == notes[1]
 
 
+def valeur_du_verrou(engine, *carte: int) -> float:
+    """Ce que les verrous ajoutent à la note d'un terrain d'une carte : (camp, carte, zone, position)."""
+    pose = terrain(engine, carte)
+    return noter(pose, verrou=5) - noter(pose)
+
+
+@pytest.mark.parametrize(("limite", "sans_effet", "zone"), [
+    (SHATRANGA, LITTLE_KNIGHT, LOCATION_SZONE),
+    (REXTERM, SUNRISE, LOCATION_MZONE),
+])
+def test_a_cartes_egales_le_terrain_qui_limite_les_effets_adverses_est_prefere(engine, limite, sans_effet, zone):
+    """Shatranga borne les effets de monstre adverses en Magie Continue ; Rexterm en interdit depuis le terrain."""
+    def note(code: int, points: float) -> float:
+        return noter(terrain(engine, (0, code, zone, POS_FACEUP_ATTACK)), verrou=points)
+
+    assert note(limite, 5) > note(sans_effet, 5)
+    assert note(limite, 0) == note(sans_effet, 0)
+    assert {nom for nom, niveau in NIVEAUX.items() if niveau.apports.verrous} == {"normal", "difficile"}
+
+
+@pytest.mark.parametrize(("code", "zone", "position"), [
+    pytest.param(SHATRANGA, LOCATION_MZONE, POS_FACEUP_ATTACK, id="hors-de-sa-zone"),
+    pytest.param(FRAGRANCE, LOCATION_SZONE, POS_FACEDOWN_DEFENSE, id="posee"),
+    pytest.param(UTOPIA_ECLAIR, LOCATION_MZONE, POS_FACEUP_ATTACK, id="pendant-son-combat-seulement"),
+    pytest.param(FUSEE, LOCATION_MZONE, POS_FACEUP_ATTACK, id="contre-son-propre-camp"),
+])
+def test_un_verrou_ne_compte_que_dans_sa_zone_et_contre_l_autre_camp(engine, code, zone, position):
+    assert [valeur_du_verrou(engine, camp, code, zone, position) for camp in (0, 1)] == [0, 0]
+
+
+def test_un_verrou_adverse_coute_et_un_verrou_partage_vaut_moins(engine):
+    """Anti-Spell Fragrance limite les deux camps, Shatranga l'autre camp seul."""
+    adverse, partage, sien = (valeur_du_verrou(engine, camp, code, LOCATION_SZONE, POS_FACEUP_ATTACK)
+                              for camp, code in ((1, SHATRANGA), (0, FRAGRANCE), (0, SHATRANGA)))
+
+    assert adverse < 0 < partage < sien
+
+
 def test_apprendre_rend_des_preferences_relues_dans_un_autre_processus(engine):
     """Le savoir voyage en JSON entre le back et le moteur : il ne dépend ni du processus ni du duel où il est né."""
     savoir, duels = apprendre(engine, HEROS, EXTRA, RESERVE, secondes=0.01, eleve=rapide(ELEVE))
@@ -406,6 +446,18 @@ def test_apprendre_rend_des_preferences_relues_dans_un_autre_processus(engine):
 
     assert duels == 1 and 0 < len(appris) <= ACTIONS_MAX
     assert ici == ailleurs and "erreur" not in simuler(engine, duel, ici)
+
+
+def test_reapprendre_un_deck_part_de_ce_qui_en_etait_su(engine):
+    """Quand le bot change, quelques minutes de duels ne valent pas ce qu'il savait déjà : il le corrige, sans repartir de zéro."""
+    su = [[0, "attaque", STRATOS, 0, 2.5], [STRATOS, "poser-monstre", LIQUID, 0, -1.2]]
+    avant = Savoir.lire(su)
+
+    inchange, duels = apprendre(engine, HEROS, EXTRA, RESERVE, secondes=0, su=avant)
+    enrichi, _ = apprendre(engine, HEROS, EXTRA, RESERVE, secondes=0.01, eleve=rapide(ELEVE), su=avant)
+
+    assert (inchange.ecrire(), duels) == (su, 0)
+    assert len(enrichi.ecrire()) > len(su) and avant.ecrire() == su
 
 
 def _coup_appris(duel: PartieSimulee, appris: list) -> list[Choix]:
@@ -425,6 +477,88 @@ def test_un_tour_appris_donne_plus_de_chances_a_ses_actions(engine):
             premiers.append(position.decision.options[coup.indices[0]][:2])
 
     assert premiers.count(("invocation-normale", STRATOS)) > 15
+
+
+HANDTRAPS = (ASH, VEILER, OGRE, FUWALOS)  # Fuwalos n'annule rien : elle se joue de la main, cela suffit
+
+
+def poses_de_monstre(engine, duel: PartieSimulee, choix: list[Choix], camp: int, niveau: Niveau) -> Counter[int]:
+    """Handtraps que le bot pose d'emblée, en 20 essais, quand il a appris à les poser."""
+    savoir = Savoir.lire([[0, "poser-monstre", code, 0, 5] for code in HANDTRAPS])
+    posees = Counter()
+    with position_du_bot(engine, duel, choix, camp, RESERVE) as position:
+        assert {("poser-monstre", code) for code in HANDTRAPS} <= {option[:2] for option in position.decision.options}
+        for graine in range(20):
+            coup = prevoir(position, replace(rapide(niveau), reponses_ratees=0), random.Random(graine), savoir)[0]
+            action, code = position.decision.options[coup.indices[0]][:2]
+            posees[code] += action == "poser-monstre"
+    return +posees
+
+
+@pytest.mark.parametrize("niveau", [*NIVEAUX.values(), ELEVE], ids=lambda niveau: niveau.nom)
+def test_au_premier_tour_le_bot_ne_pose_aucune_handtrap(engine, niveau):
+    """Posée, elle ne sert plus pendant le tour adverse : elle reste en main, même si le bot avait appris à la poser."""
+    duel = partie((ASH, OGRE, POLY, TYPHON, IMPERM), HANDTRAPS, bot_commence=True)
+
+    premiere_phase = jusqu_a(engine, duel, lambda _, decision: decision["type"] == "commande", poses=0)
+
+    assert poses_de_monstre(engine, duel, premiere_phase, 0, niveau) == {}
+
+
+@pytest.mark.parametrize("interruption", [0, 8])
+@pytest.mark.parametrize("code", [ASH, OGRE, FUWALOS])
+def test_au_premier_tour_une_handtrap_vaut_plus_en_main_que_sur_le_terrain(engine, code, interruption):
+    """Même avec un second exemplaire en main, dont l'interruption compte déjà."""
+    def note(zone: int, premier_tour: bool) -> float:
+        position = POS_FACEDOWN_DEFENSE if zone == LOCATION_HAND else POS_FACEUP_ATTACK
+        cartes = (0, code, LOCATION_HAND, POS_FACEDOWN_DEFENSE), (0, code, zone, position)
+        return noter(terrain(engine, *cartes), interruption, premier_tour=premier_tour)
+
+    assert note(LOCATION_HAND, True) > note(LOCATION_MZONE, True)
+    assert note(LOCATION_HAND, False) < note(LOCATION_MZONE, False)
+
+
+@pytest.mark.parametrize("code", [NIBIRU, STRATOS], ids=["s-invoque-depuis-la-main", "sans-effet-en-main"])
+def test_au_premier_tour_un_autre_monstre_garde_sa_valeur(engine, code):
+    pose = terrain(engine, (0, code, LOCATION_MZONE, POS_FACEUP_ATTACK))
+
+    assert noter(pose, 8, premier_tour=True) == noter(pose, 8)
+
+
+def handtraps_invoquees(engine, main: tuple[int, ...], niveau: Niveau) -> Counter[int]:
+    """Handtraps que le bot invoque d'emblée au premier tour du duel, en 10 essais."""
+    duel = partie((ASH, OGRE, POLY, TYPHON, IMPERM), main, bot_commence=True)
+    premiere_phase = jusqu_a(engine, duel, lambda _, decision: decision["type"] == "commande", poses=0)
+    patient = replace(niveau, tour=Effort(secondes=60, essais=40))
+    with position_du_bot(engine, duel, premiere_phase, 0, RESERVE) as position:
+        premiers = [prevoir(position, patient, random.Random(graine))[0].indices[0] for graine in range(10)]
+        options = [position.decision.options[rang][:2] for rang in premiers]
+    return Counter(code for action, code in options if action == "invocation-normale")
+
+
+@pytest.mark.parametrize("niveau", [*NIVEAUX.values(), ELEVE], ids=lambda niveau: niveau.nom)
+def test_au_premier_tour_le_bot_n_invoque_pas_une_handtrap_pour_rien(engine, niveau):
+    assert handtraps_invoquees(engine, (ASH, OGRE), niveau) == {}
+
+
+def test_au_premier_tour_une_handtrap_sert_encore_de_materiel(engine):
+    """Effect Veiler devient Linkuriboh : une carte de l'extra deck contre une carte de la main."""
+    assert handtraps_invoquees(engine, HANDTRAPS, NIVEAUX["difficile"]).keys() == {VEILER}
+
+
+def test_apres_le_premier_tour_poser_un_monstre_reste_permis(engine):
+    """Il peut protéger les points de vie du bot."""
+    duel = partie((ASH, OGRE, POLY, TYPHON, IMPERM), HANDTRAPS)
+
+    assert poses_de_monstre(engine, duel, jusqu_a(engine, duel, au_tour_du_bot, poses=0), 1, NIVEAUX["difficile"])
+
+
+def test_une_lecon_du_premier_tour_ne_compte_pas_les_poses_evitees(engine, monkeypatch):
+    """Une action que le bot ne tire jamais n'est ni renforcée ni affaiblie par ce qu'il joue à la place."""
+    monkeypatch.setattr("solver.bot.apprentissage.TOURS", 1)
+    savoir, _ = apprendre(engine, HANDTRAPS * 8, EXTRA, RESERVE, secondes=0.01, eleve=rapide(ELEVE))
+
+    assert not [ligne for ligne in savoir.ecrire() if ligne[1] == "poser-monstre"]
 
 
 def test_un_tour_au_hasard_dure_plus_quand_finir_a_moins_de_chances(engine):

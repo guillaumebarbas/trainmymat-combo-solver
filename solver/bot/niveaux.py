@@ -34,7 +34,8 @@ class Niveau:
 
 
 # Facile garde sa force d'avant, pour découvrir un deck.
-APPORTS = Apports(interruptions=8, savoir=1, reponses=0.5, variation=0.6, finir=0.2, manches=True, combat=0.9, ensemble=3)
+APPORTS = Apports(interruptions=8, verrous=40, savoir=1, reponses=0.5, variation=0.6, finir=0.2, manches=True, combat=0.9,
+                  ensemble=3)
 
 NIVEAUX = {niveau.nom: niveau for niveau in (
     Niveau("facile", tour=Effort(secondes=0.3, essais=12), reponse=Effort(secondes=0.3, essais=8), reponses_ratees=0.5),

@@ -12,6 +12,9 @@ from .position import Decision
 
 type Action = tuple[int, str, int, int]  # (carte qui agit, ou 0 pour toutes ; action ; carte choisie ; effet)
 
+# Façon de jouer du bot. À augmenter à la main quand ses règles ou ses réglages changent ce qu'il apprend : le backend fait
+# alors réapprendre chaque deck une fois, la nuit, et l'ancien savoir sert en attendant.
+VERSION_DU_BOT = 1
 PARTOUT = 0
 FORCE_MAX = 5  # au-delà, le bot n'essaierait plus rien d'autre
 JOUER_UNE_CARTE = {"commande", "combat", "chaine"}

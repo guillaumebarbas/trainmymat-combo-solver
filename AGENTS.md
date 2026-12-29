@@ -76,20 +76,31 @@ Usages :
   essai et range les options sans l'ordre du moteur. Les cartes du deck citées par l'effet en cours gardent leur place :
   le moteur en tient une, et la réécrire fausse l'essai ou fait planter ocgcore. Toute information ajoutée passe par ce
   module, avec un test « même coup quand le caché change » (`tests/test_bot.py`).
+  Au premier tour du duel, aucun niveau ne pose de handtrap (monstre dont le script a un effet rapide depuis la main),
+  sauf si rien d'autre n'est jouable (`garder_handtraps`, coupé seulement pour mesurer). Invoquée et laissée sur le terrain,
+  elle ne vaut rien non plus ; elle peut encore servir de matériel. Celles qui s'invoquent elles-mêmes ne sont pas concernées.
   Ce qu'un niveau ajoute à la recherche de base (`Apports`) : les interruptions du terrain, lues dans le script des
-  cartes (`interruptions.py`), le savoir du deck (`savoir.py`), les réponses imaginées (l'autre camp répond une fois
-  pendant que le bot départage ses meilleures suites), les attaques choisies d'après l'ATK et la DEF visibles
+  cartes (`interruptions.py`), les verrous (effets continus qui empêchent l'autre camp d'activer, dans leur zone
+  seulement ; ceux qui gênent aussi le bot comptent moitié, ceux du combat pas du tout), le savoir du deck
+  (`savoir.py`), les réponses imaginées (l'autre camp répond une fois pendant que le bot départage ses meilleures
+  suites), les attaques choisies d'après l'ATK et la DEF visibles
   (`combat.py`), les manches (les réponses les moins bonnes s'arrêtent tôt) et `ensemble` (essais menés en même temps,
   rendus dans l'ordre demandé pour que le coup reste le même d'une fois sur l'autre). Il change aussi deux réglages de
   cette recherche : `variation` et `finir`.
   Réglages des niveaux : `solver/bot/niveaux.py` seulement ; après un changement, refaire `outils/mesurer_bot.py`
-  (niveaux entre eux, `avant` pour le bot sans apport) et `outils/mesurer_charge.py` (temps de réponse des autres
-  parties).
+  (niveaux entre eux, `avant` pour le bot sans apport, `actuel` pour celui d'avant les verrous et les handtraps
+  gardées) et `outils/mesurer_charge.py` (temps de réponse des autres parties).
 - `POST /simulation/bot/apprentissage` — ce que le bot retient d'un deck : `deck` (40 à 60), `extra` et `reserve`, comme
   ci-dessus. Il le joue contre lui-même (`solver/bot/apprentissage.py`) pendant `COMBO_SOLVER_BOT_APPRENTISSAGE` secondes
   et rend `savoir`, à renvoyer tel quel avec chaque coup : le service n'en garde rien. Un deck à la fois par worker, dans
   un processus lancé pour lui, en priorité basse ; 503 s'il y en a déjà un, ou après 285 s. Le backend l'appelle la nuit.
+  `savoir`, facultatif : ce que le bot savait du deck, qu'il reprend au lieu de repartir de zéro (deux apprentissages de
+  quatre minutes se ressemblent peu : un nouveau départ peut le faire jouer moins bien qu'avant).
   `outils/apprendre_decks.py` fait la même chose sur un fichier de decks, pour mesurer.
+  `versionBot`, rendu ici et par `GET /version`, numérote la façon de jouer du bot (`VERSION_DU_BOT`, `savoir.py`) : le
+  backend réapprend une fois chaque deck dont le savoir porte un autre numéro. L'augmenter à la main avec tout changement
+  des règles ou des réglages du bot, sinon les decks gardent ses anciennes habitudes. Il n'entre pas dans les `versions`
+  d'une partie : un bot qui change ne fait revérifier aucun replay.
 - `POST /simulation/graphe` — graphe TrainMyMat tiré des lignes d'un arbre de simulation
   (`solver/graphe_simulation.py`) : même partie que `/simulation/etat` (deck, main, graine,
   `adversaire`, `tours`), `joueur` (0, ou 1 quand l'utilisateur joue en second), `titre` et

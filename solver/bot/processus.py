@@ -97,13 +97,14 @@ class Apprentissage:
     def en_cours(self) -> bool:
         return self._verrou.locked()
 
-    def apprendre(self, main: tuple[int, ...], extra: tuple[int, ...], reserve: tuple[int, ...]) -> tuple[list[list], int]:
+    def apprendre(self, main: tuple[int, ...], extra: tuple[int, ...], reserve: tuple[int, ...],
+                  su: Savoir | None = None) -> tuple[list[list], int]:
         """Savoir du deck, en JSON, et nombre de duels joués ; `BotOccupe` si un autre deck s'apprend ou si c'est trop long."""
         if not self._verrou.acquire(blocking=False):
             raise BotOccupe("Le bot apprend déjà un autre deck.")
         try:
             with get_context("spawn").Pool(1, ceder_le_processeur) as processus:  # arrêté en sortant, quoi qu'il fasse
-                return processus.apply_async(_apprendre, (main, extra, reserve, self._secondes)).get(self._arret)
+                return processus.apply_async(_apprendre, (main, extra, reserve, self._secondes, su)).get(self._arret)
         except TropLong as erreur:
             raise BotOccupe("Le bot n'a pas fini d'apprendre ce deck à temps.") from erreur
         finally:
@@ -125,8 +126,9 @@ def _reflechir(demande: Demande) -> tuple[list[Choix], float]:
                       demande.savoir, demande.echeance), commence)
 
 
-def _apprendre(main: tuple[int, ...], extra: tuple[int, ...], reserve: tuple[int, ...], secondes: float) -> tuple[list[list], int]:
-    savoir, duels = apprendre(_moteur(donnees_du_service().actives()), main, extra, reserve, secondes)
+def _apprendre(main: tuple[int, ...], extra: tuple[int, ...], reserve: tuple[int, ...], secondes: float,
+               su: Savoir | None) -> tuple[list[list], int]:
+    savoir, duels = apprendre(_moteur(donnees_du_service().actives()), main, extra, reserve, secondes, su=su)
     return savoir.ecrire(), duels
 
 
