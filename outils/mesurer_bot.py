@@ -3,15 +3,16 @@
 Usage : .venv/bin/python -m outils.mesurer_bot <decks.json> --paire difficile facile --duels 100 --graine 1
 
 `decks.json` : liste de decks {"name", "main": [codes], "extra": [codes]}, avec "savoir" s'ils ont été appris
-(`outils/apprendre_decks.py`). Chaque tirage (deux decks, deux mains, une graine) se joue deux fois en échangeant les
+(`outils/apprendre_decks.py`) et "lignes" s'ils ont des combos (`solver/bot/tri.py`). Chaque tirage (deux decks, deux mains, une graine) se joue deux fois en échangeant les
 niveaux : la chance du tirage profite autant à l'un qu'à l'autre. Garder des graines pour régler les niveaux et d'autres
 pour la mesure finale. Les données de cartes sont celles du service (`COMBO_SOLVER_CARTES_DOSSIER`), à défaut celles de
-`vendor/`.
+`vendor/`. Une réflexion se borne en essais, ceux que le bot a le temps de faire (`CADENCES`) : la même commande donne le
+même résultat, et une machine chargée allonge la mesure sans que les bots réfléchissent moins.
 
 Une paire nomme des niveaux du bot, ou l'une de ces références, au temps de réflexion de Difficile :
 - `avant` : le bot sans apport ;
-- `actuel` : Difficile quand il posait encore ses handtraps au premier tour et ne comptait pas les verrous. Il joue avec
-  `ancien_savoir`, ce que le deck avait appris alors, s'il est dans le fichier.
+- `actuel` : Difficile au 2026-12-31, avant qu'il garde ses handtraps à tous les tours et connaisse des combos. Il joue
+  avec `ancien_savoir`, ce que le deck avait appris alors, s'il est dans le fichier.
 `avant+savoir` n'ajoute que cet apport, réglé comme en Difficile ; `difficile+verrous=2` essaie un autre réglage. L'API
 ne connaît pas ces noms.
 """
@@ -27,15 +28,24 @@ from multiprocessing import get_context
 from pathlib import Path
 
 from solver.bot.arene import MAIN_DE_DEPART, Bilan, duel_de_bots
+from solver.bot.lignes import Ligne
 from solver.bot.niveaux import NIVEAUX, Niveau
 from solver.bot.recherche import Apports, Effort
 from solver.bot.savoir import Savoir
 from solver.cartes import donnees_du_service
 from solver.simulateur import MAX_TOURS, Adversaire, PartieSimulee
 
+# Essais par seconde d'un bot dont la machine est occupée : pendant son tour, puis en réponse. À remesurer si un essai change.
+CADENCES = 55, 75
+BLOCAGE = 60  # secondes : ne borne qu'un essai qui ne finirait pas
+
 AVANT = Niveau("avant", tour=Effort(secondes=3.5, essais=2000), reponse=Effort(secondes=1.2, essais=200),
-               apports=Apports(garder_handtraps=False))
-ACTUEL = replace(AVANT, nom="actuel", apports=replace(NIVEAUX["difficile"].apports, verrous=0, garder_handtraps=False))
+               apports=Apports(garder_handtraps=False, garder_ensuite=False))
+# Réglages écrits en entier : ceux de Difficile changent, pas la référence. Toute règle ajoutée à `Apports` s'éteint ici.
+# Son tour vaut 3,5 s : à la mesure, ses essais y vont 8 % plus vite que ceux de Difficile, qui en compte donc moins.
+ACTUEL = replace(AVANT, nom="actuel", tour=Effort(secondes=3.8, essais=2000), apports=Apports(
+    interruptions=8, verrous=40, savoir=1, reponses=0.5, variation=0.6, finir=0.2, manches=True, combat=0.9, ensemble=3,
+    garder_ensuite=False))
 REFERENCES = {reference.nom: reference for reference in (AVANT, ACTUEL)}
 APPORTS = tuple(Apports.__dataclass_fields__)
 
@@ -48,6 +58,7 @@ class Duel:
     reserve: tuple[int, ...]
     temps: float  # part du temps de réflexion
     savoirs: tuple[list, list] = ([], [])  # ce que le bot a appris de chaque deck ; ne sert qu'aux niveaux qui ont cet apport
+    lignes: tuple[tuple[Ligne, ...], tuple[Ligne, ...]] = ((), ())  # combos connus de chaque deck ; de même
 
 
 def niveau(nom: str, temps: float = 1) -> Niveau:
@@ -58,13 +69,15 @@ def niveau(nom: str, temps: float = 1) -> Niveau:
     if base not in connus or not set(reglages) <= set(APPORTS):
         raise argparse.ArgumentTypeError(f"{nom} : attendu {', '.join(connus)}, puis [+{'][+'.join(APPORTS)}]")
     lu = connus[base]
-    apports = replace(lu.apports, **{apport: float(valeur) if valeur else getattr(NIVEAUX["difficile"].apports, apport)
-                                     for apport, valeur in reglages.items()})
-    return replace(lu, nom=nom, apports=apports, tour=_au_prorata(lu.tour, temps), reponse=_au_prorata(lu.reponse, temps))
+    apports = replace(lu.apports, **{
+        apport: Apports.__dataclass_fields__[apport].type(float(valeur)) if valeur else getattr(NIVEAUX["difficile"].apports, apport)
+        for apport, valeur in reglages.items()})
+    return replace(lu, nom=nom, apports=apports, tour=_en_essais(lu.tour, temps * CADENCES[0]),
+                   reponse=_en_essais(lu.reponse, temps * CADENCES[1]))
 
 
-def _au_prorata(effort: Effort, temps: float) -> Effort:
-    return replace(effort, secondes=effort.secondes * temps)
+def _en_essais(effort: Effort, cadence: float) -> Effort:
+    return replace(effort, secondes=BLOCAGE, essais=max(1, min(effort.essais, round(effort.secondes * cadence))))
 
 
 def reserve_des(decks: list[dict]) -> tuple[int, ...]:
@@ -82,9 +95,14 @@ def tirer(decks: list[dict], paire: tuple[str, str], duels: int, graine: int, te
             deck=tuple(premier["main"]), extra=tuple(premier["extra"]), main=mains[0], graine=alea.getrandbits(32),
             tours=MAX_TOURS, adversaire=Adversaire(tuple(second["main"]), tuple(second["extra"]), mains[1]))
         tirages += [Duel(partie, (premier["name"], second["name"]), niveaux, reserve, temps,
-                         tuple(_savoir(deck, nom) for deck, nom in zip((premier, second), niveaux)))
+                         tuple(_savoir(deck, nom) for deck, nom in zip((premier, second), niveaux)),
+                         (lignes_de(premier), lignes_de(second)))
                     for niveaux in (paire, paire[::-1])]
     return tirages[:duels]
+
+
+def lignes_de(deck: dict) -> tuple[Ligne, ...]:
+    return tuple(filter(None, map(Ligne.lire, deck.get("lignes") or ())))
 
 
 def _savoir(deck: dict, nom: str) -> list:
@@ -96,7 +114,7 @@ def _savoir(deck: dict, nom: str) -> list:
 def jouer(duel: Duel) -> Bilan:
     premier, second = (niveau(nom, duel.temps) for nom in duel.niveaux)
     return duel_de_bots(donnees_du_service().actives().moteur(), duel.partie, (premier, second), duel.reserve,
-                         tuple(Savoir.lire(savoir) for savoir in duel.savoirs))
+                         tuple(Savoir.lire(savoir) for savoir in duel.savoirs), lignes=duel.lignes)
 
 
 def incertitude(victoires: int, total: int) -> tuple[float, float]:

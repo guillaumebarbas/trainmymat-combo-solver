@@ -16,10 +16,12 @@ from fastapi import FastAPI, Header, HTTPException
 from pydantic import AfterValidator, BaseModel, Field
 
 from solver import amont
+from solver.bot.lignes import CHOISIES_MAX, ETAPES_MAX, Ligne
 from solver.bot.niveaux import NIVEAUX
 from solver.bot.position import PositionInvalide
 from solver.bot.processus import Apprentissage, BotOccupe, Reflexions
 from solver.bot.savoir import ACTIONS_MAX, VERSION_DU_BOT, Savoir
+from solver.bot.tri import COMBOS_MAX, Combo
 from solver.cartes import Donnees, MiseAJourImpossible, dernier_commit, donnees_du_service
 from solver.duel import etat_du_duel
 from solver.numeros import couverture
@@ -69,7 +71,13 @@ APPRENTISSAGE = Apprentissage(float(os.environ.get("COMBO_SOLVER_BOT_APPRENTISSA
 Code = Annotated[int, Field(ge=1, le=0xFFFFFFFF)]
 LigneDeSavoir = Annotated[list[int | float | Annotated[str, Field(max_length=100)]], Field(max_length=8)]
 # Un duel entre deux joueurs répond aussi aux fenêtres de l'autre : le double d'une partie en solo.
+Option = Annotated[list[int | Annotated[str, Field(max_length=100)]], Field(max_length=6)]
+EtapeDeCombo = Annotated[list[int | Annotated[str, Field(max_length=100)] | Annotated[list[Option], Field(max_length=CHOISIES_MAX)]
+                              | None], Field(max_length=5)]
+LigneDeCombo = Annotated[list[EtapeDeCombo], Field(max_length=ETAPES_MAX)]
+
 MAX_CHOIX_DUEL = 3000
+MAX_LIGNES_DU_BOT = 20
 
 
 class LimitesGrapheDTO(BaseModel):
@@ -207,6 +215,8 @@ class BotDTO(PartieDTO):
     reserve: list[Code] = Field(..., min_length=1, max_length=3000)
     # Ce que le bot a appris de son deck (`/simulation/bot/apprentissage`). Une ligne inconnue de cette version ne sert pas.
     savoir: list[LigneDeSavoir] = Field(default_factory=list, max_length=ACTIONS_MAX)
+    # Combos qu'il connaît, le meilleur d'abord, tels que rendus par `/simulation/bot/combos`. D'une autre version, ignorés.
+    lignes: list[LigneDeCombo] = Field(default_factory=list, max_length=MAX_LIGNES_DU_BOT)
 
 
 class DeckAApprendreDTO(BaseModel):
@@ -227,6 +237,24 @@ class LigneDTO(BaseModel):
     """Ligne d'un arbre de simulation : ses choix depuis le début de la partie, comme `SimulationDTO.choix`."""
     nom: str = Field(..., min_length=1, max_length=20)
     choix: list[ChoixDTO] = Field(default_factory=list, max_length=1500)
+
+
+class ComboDTO(PartieDTO):
+    """Combo publié : sa partie, le joueur de son auteur et ses lignes. `repere` est rendu tel quel."""
+    repere: str = Field(..., min_length=1, max_length=40)
+    joueur: int = Field(0, ge=0, le=1)
+    lignes: list[LigneDTO] = Field(..., min_length=1, max_length=MAX_LIGNES)
+
+    def combo(self) -> Combo:
+        return Combo(self.repere, self.partie(), self.joueur, tuple(_choix(ligne.choix) for ligne in self.lignes))
+
+
+class CombosATrierDTO(BaseModel):
+    """Deck d'un bot et combos publiés qui lui ressemblent, le plus proche d'abord."""
+    deck: list[Code] = Field(..., min_length=40, max_length=60)
+    extra: list[Code] = Field(default_factory=list, max_length=15)
+    reserve: list[Code] = Field(..., min_length=1, max_length=3000)
+    combos: list[ComboDTO] = Field(..., min_length=1, max_length=COMBOS_MAX)
 
 
 class GrapheSimulationDTO(PartieDTO):
@@ -450,7 +478,7 @@ def coup_du_bot(requete: BotDTO, x_solver_token: str = Header(default="")):
     try:
         valider(partie)
         coup = BOT.demander(partie, choix, requete.camp, tuple(requete.reserve), requete.niveau,
-                            Savoir.lire(requete.savoir))
+                            Savoir.lire(requete.savoir), tuple(filter(None, map(Ligne.lire, requete.lignes))))
     except (PartieInvalide, PositionInvalide) as erreur:
         raise HTTPException(status_code=400, detail=str(erreur)) from erreur
     except BotOccupe as erreur:
@@ -477,6 +505,26 @@ def apprendre_un_deck(requete: DeckAApprendreDTO, x_solver_token: str = Header(d
         raise HTTPException(status_code=503, detail=str(erreur)) from erreur
     logger.info("Bot : deck appris en %d s (%d duels, %d préférences)", time.perf_counter() - debut, duels, len(savoir))
     return {"savoir": savoir, "duels": duels, "versionBot": VERSION_DU_BOT}
+
+
+@app.post("/simulation/bot/combos")
+def trier_les_combos(requete: CombosATrierDTO, x_solver_token: str = Header(default="")):
+    """Lignes de ces combos qui servent à ce deck, la meilleure d'abord, chacune avec le `repere` de son combo : chaque
+    `ligne` se renvoie telle quelle avec les coups du bot. Un combo qui ne se rejoue plus, dont le départ manque au deck ou
+    qui ne vaut pas mieux que ne rien jouer n'en donne aucune. 503 comme l'apprentissage, 400 si la réserve ne suffit pas.
+    """
+    verifier_jeton(x_solver_token)
+    debut = time.perf_counter()
+    try:
+        lignes = APPRENTISSAGE.trier(tuple(requete.deck), tuple(requete.extra), tuple(requete.reserve),
+                                     [combo.combo() for combo in requete.combos])
+    except PositionInvalide as erreur:
+        raise HTTPException(status_code=400, detail=str(erreur)) from erreur
+    except BotOccupe as erreur:
+        logger.warning("Bot : aucun combo trié après %d ms", (time.perf_counter() - debut) * 1000)
+        raise HTTPException(status_code=503, detail=str(erreur)) from erreur
+    logger.info("Bot : %d combos triés en %d s, %d lignes gardées", len(requete.combos), time.perf_counter() - debut, len(lignes))
+    return {"lignes": [{"combo": triee.repere, "ligne": triee.ligne.ecrire()} for triee in lignes]}
 
 
 @app.post("/simulation/terrain")

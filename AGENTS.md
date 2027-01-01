@@ -65,10 +65,10 @@ Usages :
   inscrit dans `solver/duel.py`, avec un test de `tests/test_duel.py`.
 - `POST /simulation/bot` — coup du bot du mode « vs Bot » (`solver/bot/`) : même partie que `/simulation/etat`, `choix`
   déjà joués, `camp` (joueur du moteur tenu par le bot), `niveau` (`facile`, `normal`, `difficile`), `reserve` (cartes
-  jouées dans la méta, ≤ 3000 : ce qu'il imagine dans les zones cachées) et `savoir` facultatif (≤ 1200 lignes : ce qu'il
-  a appris de son deck ; une ligne inconnue est ignorée). Rend `choix` : son coup, puis la suite qu'il
-  prévoit, chacun avec l'empreinte de sa décision ; on joue la suite tant que les décisions correspondent, sinon on
-  redemande. 400 si la décision n'est pas à lui ou si la partie ne se rejoue pas, 503 si aucun processus ne répond à
+  jouées dans la méta, ≤ 3000 : ce qu'il imagine dans les zones cachées), `savoir` facultatif (≤ 1200 lignes : ce qu'il
+  a appris de son deck) et `lignes` facultatif (≤ 20 combos rendus par `/simulation/bot/combos`, le meilleur d'abord) ; un
+  élément d'une autre version est ignoré. Rend `choix` : son coup, puis la suite qu'il prévoit, chacun avec l'empreinte
+  de sa décision ; on joue la suite tant que les décisions correspondent, sinon on redemande. 400 si la décision n'est pas à lui ou si la partie ne se rejoue pas, 503 si aucun processus ne répond à
   temps (4,5 s, attente comprise).
   La réflexion tourne dans des processus à part (`solver/bot/processus.py`, `COMBO_SOLVER_BOT_PROCESSUS` par worker) et
   ne prend jamais `_verrou` : ne pas la ramener dans un worker, elle ferait attendre toutes les parties.
@@ -76,20 +76,28 @@ Usages :
   essai et range les options sans l'ordre du moteur. Les cartes du deck citées par l'effet en cours gardent leur place :
   le moteur en tient une, et la réécrire fausse l'essai ou fait planter ocgcore. Toute information ajoutée passe par ce
   module, avec un test « même coup quand le caché change » (`tests/test_bot.py`).
-  Au premier tour du duel, aucun niveau ne pose de handtrap (monstre dont le script a un effet rapide depuis la main),
-  sauf si rien d'autre n'est jouable (`garder_handtraps`, coupé seulement pour mesurer). Invoquée et laissée sur le terrain,
-  elle ne vaut rien non plus ; elle peut encore servir de matériel. Celles qui s'invoquent elles-mêmes ne sont pas concernées.
+  À tous les tours, aucun niveau ne pose de handtrap (monstre dont le script a un effet rapide depuis la main), sauf si
+  l'attaque visible d'en face le tuerait sans elle ou, au premier tour, si rien d'autre n'est jouable (`garder_handtraps`,
+  `garder_ensuite`, coupés seulement pour mesurer). Invoquée et laissée sur le terrain au même tour, elle retire à la suite
+  plus qu'un bon terrain ne rapporte (`PERDUE`) ; elle peut encore servir de matériel. Un tour qui en perd une se
+  cherche de nouveau sans elle (`REPRISES`), et ne se joue que s'il gagne quand rien d'autre ne gagne. Celles qui s'invoquent
+  elles-mêmes ne sont pas concernées.
   Ce qu'un niveau ajoute à la recherche de base (`Apports`) : les interruptions du terrain, lues dans le script des
   cartes (`interruptions.py`), les verrous (effets continus qui empêchent l'autre camp d'activer, dans leur zone
   seulement ; ceux qui gênent aussi le bot comptent moitié, ceux du combat pas du tout), le savoir du deck
   (`savoir.py`), les réponses imaginées (l'autre camp répond une fois pendant que le bot départage ses meilleures
   suites), les attaques choisies d'après l'ATK et la DEF visibles
-  (`combat.py`), les manches (les réponses les moins bonnes s'arrêtent tôt) et `ensemble` (essais menés en même temps,
-  rendus dans l'ordre demandé pour que le coup reste le même d'une fois sur l'autre). Il change aussi deux réglages de
-  cette recherche : `variation` et `finir`.
+  (`combat.py`), `marge` (ce qu'une carte jouée depuis la main au tour adverse doit rapporter de plus que passer),
+  `sans_doublon` (pas d'annulation depuis la main contre un effet déjà arrêté), `prudent` (ni attaque perdue d'avance, ni
+  effet qui détruit ses propres cartes, sauf s'il y gagne), `lignes` (attaquer tout de suite puis les combos connus,
+  essayés avant de chercher et comparés à ses propres idées : `lignes.py`), `main_melangee` (dans un essai, la suite
+  prévue tient après une recherche dans le deck, qui mélange la main), `revoir` (dans la vraie partie, il y réfléchit de
+  nouveau, avec la carte cherchée sous les yeux), les manches (les réponses les moins bonnes s'arrêtent tôt) et
+  `ensemble` (essais menés en même temps, rendus dans l'ordre demandé pour que le coup reste le même d'une fois sur
+  l'autre). Il change aussi deux réglages de cette recherche : `variation` et `finir`.
   Réglages des niveaux : `solver/bot/niveaux.py` seulement ; après un changement, refaire `outils/mesurer_bot.py`
-  (niveaux entre eux, `avant` pour le bot sans apport, `actuel` pour celui d'avant les verrous et les handtraps
-  gardées) et `outils/mesurer_charge.py` (temps de réponse des autres parties).
+  (niveaux entre eux, `avant` pour le bot sans apport, `actuel` pour Difficile au 2026-12-31, avant les handtraps
+  gardées à tous les tours et les combos) et `outils/mesurer_charge.py` (temps de réponse des autres parties).
 - `POST /simulation/bot/apprentissage` — ce que le bot retient d'un deck : `deck` (40 à 60), `extra` et `reserve`, comme
   ci-dessus. Il le joue contre lui-même (`solver/bot/apprentissage.py`) pendant `COMBO_SOLVER_BOT_APPRENTISSAGE` secondes
   et rend `savoir`, à renvoyer tel quel avec chaque coup : le service n'en garde rien. Un deck à la fois par worker, dans
@@ -101,6 +109,13 @@ Usages :
   backend réapprend une fois chaque deck dont le savoir porte un autre numéro. L'augmenter à la main avec tout changement
   des règles ou des réglages du bot, sinon les decks gardent ses anciennes habitudes. Il n'entre pas dans les `versions`
   d'une partie : un bot qui change ne fait revérifier aucun replay.
+- `POST /simulation/bot/combos` — les combos publiés qui servent au deck d'un bot (`solver/bot/tri.py`) : `deck`, `extra`,
+  `reserve`, et `combos` (1 à 40, le plus proche du deck d'abord), chacun avec sa partie comme `/simulation/etat`
+  (`adversaire`, `tours`, `terrain` et `anciensNumeros` compris), `repere` (rendu tel quel), `joueur` de l'auteur et ses
+  `lignes` (`nom`, `choix`). Chaque ligne est rejouée, traduite en suite d'actions, puis jouée avec quatre mains du deck
+  qui contiennent ses cartes de départ. Rend `lignes` (≤ 12, `combo` = le repère, `ligne` à renvoyer telle quelle avec les
+  coups) ; une ligne qui ne se rejoue plus, dont le départ manque au deck ou qui ne vaut pas mieux que ne rien jouer est
+  écartée. Même processus et même verrou que l'apprentissage, donc un deck à la fois ; il rend ce qu'il a après 120 s.
 - `POST /simulation/graphe` — graphe TrainMyMat tiré des lignes d'un arbre de simulation
   (`solver/graphe_simulation.py`) : même partie que `/simulation/etat` (deck, main, graine,
   `adversaire`, `tours`), `joueur` (0, ou 1 quand l'utilisateur joue en second), `titre` et

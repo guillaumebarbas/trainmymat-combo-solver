@@ -17,7 +17,7 @@ PAS = 0.5  # part de l'écart rattrapée à chaque choix retenu
 TOURS = 3  # commencer, jouer en second, puis poursuivre sur son terrain
 # L'autre camp ne répond pas : un tour appris est celui que le deck cherche à jouer.
 ELEVE = Niveau("apprentissage", tour=Effort(secondes=3, essais=300), reponse=Effort(secondes=0.3, essais=8), reponses_ratees=1,
-               apports=Apports(interruptions=8, verrous=40, savoir=1, variation=0.6, finir=0.2))
+               apports=Apports(interruptions=8, verrous=40, savoir=1, variation=0.6, finir=0.2, prudent=True, main_melangee=True))
 
 
 def apprendre(engine: Engine, main: tuple[int, ...], extra: tuple[int, ...], reserve: Iterable[int], secondes: float,

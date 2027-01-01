@@ -2,14 +2,15 @@
 
 import random
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 
 from ..ocg import Engine
 from ..simulateur import MAX_TOURS, DecisionNonSupportee, PartieSimulee, _duel
+from .lignes import Ligne
 from .niveaux import Niveau, prevoir
-from .position import CoupRefuse, Decision, Deroulement, Position, Reserve
-from .recherche import CoupPrevu, coup_simple
+from .position import CoupPrevu, CoupRefuse, Decision, Deroulement, Position, Reserve
+from .recherche import coup_simple
 from .savoir import Savoir
 
 LIMITE_CHOIX = 1500  # celle de l'API
@@ -27,8 +28,10 @@ class Bilan:
 
 def duel_de_bots(engine: Engine, partie: PartieSimulee, niveaux: tuple[Niveau, Niveau], reserve: Iterable[int],
                  savoirs: tuple[Savoir | None, Savoir | None] = (None, None), tours: int = MAX_TOURS,
-                 suivre: Callable[[Deroulement, Decision, CoupPrevu], None] | None = None) -> Bilan:
-    """`savoirs` : ce que chaque camp a appris de son deck. `suivre` reçoit chaque coup, juste avant qu'il soit joué."""
+                 suivre: Callable[[Deroulement, Decision, CoupPrevu], None] | None = None,
+                 lignes: tuple[Sequence[Ligne], Sequence[Ligne]] = ((), ())) -> Bilan:
+    """`savoirs` : ce que chaque camp a appris de son deck ; `lignes` : les combos qu'il en connaît. `suivre` reçoit chaque
+    coup, juste avant qu'il soit joué."""
     imaginables, alea, bilan = Reserve.depuis(engine, reserve), random.Random(partie.graine), Bilan()
     suites: tuple[list[CoupPrevu], list[CoupPrevu]] = ([], [])
     with _duel(engine, partie) as duel:
@@ -39,9 +42,9 @@ def duel_de_bots(engine: Engine, partie: PartieSimulee, niveaux: tuple[Niveau, N
             camp = deroulement.camp = decision.joueur
             position = Position(deroulement, decision, imaginables)
             suite = suites[camp]
-            if not suite or suite[0].cle != decision.cle:
+            if not suite or not suite[0].repond_a(decision):
                 debut = time.monotonic()
-                suite[:] = prevoir(position, niveaux[camp], alea, savoirs[camp])
+                suite[:] = prevoir(position, niveaux[camp], alea, savoirs[camp], lignes[camp])
                 bilan.reflexions[camp].append(time.monotonic() - debut)
             coup = suite.pop(0)
             bilan.choix += 1

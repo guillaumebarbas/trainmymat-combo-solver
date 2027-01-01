@@ -12,9 +12,11 @@ from fastapi.testclient import TestClient
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import app as service  # noqa: E402
-from solver.bot.processus import Apprentissage, BotOccupe  # noqa: E402
+from solver.bot.processus import Apprentissage, BotOccupe, CoupDuBot  # noqa: E402
 from solver.bot.savoir import ACTIONS_MAX  # noqa: E402
+from solver.bot.tri import COMBOS_MAX  # noqa: E402
 from solver.ocg import VENDOR  # noqa: E402
+from solver.simulateur import Choix  # noqa: E402
 
 JETON = {"X-Solver-Token": "secret"}
 STRATOS, LIQUID, POLY = 40044918, 59392529, 24094653
@@ -532,7 +534,61 @@ def test_un_bot_occupe_le_dit_sans_faire_attendre(client, monkeypatch):
     assert client.post("/simulation/bot", json=DUEL_CONTRE_LE_BOT, headers=JETON).status_code == 503
 
 
+def test_un_coup_sans_ligne_reste_celui_d_avant(client, monkeypatch):
+    """Le bot ne reçoit de combos que si le backend en envoie ; une ligne d'un autre format est ignorée."""
+    recues = []
+
+    def demander(*args):
+        recues.append(args[-1])
+        return CoupDuBot([Choix((0,))], 0)
+    monkeypatch.setattr(service.BOT, "demander", demander)
+    ligne = [["commande", STRATOS, 0, [["invocation-normale", STRATOS, 0, 0, 2, 0]], None]]
+
+    reponses = [client.post("/simulation/bot", json={**DUEL_CONTRE_LE_BOT, **champs}, headers=JETON)
+                for champs in ({}, {"lignes": []}, {"lignes": [[["autre", "format"]]]}, {"lignes": [ligne]})]
+
+    assert [len(lignes) for lignes in recues] == [0, 0, 0, 1]
+    assert {reponse.status_code for reponse in reponses} == {200} and len({reponse.text for reponse in reponses}) == 1
+    for trop in ([ligne] * 21, [ligne * 201], [[[*ligne[0][:3], ligne[0][3] * 16, None]]], [[["a" * 200]]]):
+        assert client.post("/simulation/bot", json={**DUEL_CONTRE_LE_BOT, "lignes": trop}, headers=JETON).status_code == 422
+
+
 DECK_A_APPRENDRE = {"deck": HERO["deck"] * 7, "extra": HERO["extra"], "reserve": DEFENSES}
+COMBO = {**HERO, "repere": "12", "lignes": [{"nom": "A", "choix": [{"indices": [0]}]}]}
+
+
+def test_la_route_des_combos_est_bornee(client, monkeypatch, caplog):
+    route, demande = "/simulation/bot/combos", {**DECK_A_APPRENDRE, "combos": [COMBO]}
+    monkeypatch.setattr(service.APPRENTISSAGE, "trier", lambda *_: [])
+    assert client.post(route, json=demande).status_code == 401
+    for champs in ({"deck": HERO["deck"]}, {"reserve": []}, {"combos": []}, {"combos": [COMBO] * (COMBOS_MAX + 1)},
+                   *({"combos": [{**COMBO, **combo}]} for combo in (
+                       {"repere": "1" * 41}, {"joueur": 2}, {"lignes": []}, {"lignes": COMBO["lignes"] * 31},
+                       {"lignes": [{"nom": "A", "choix": [{"indices": [0]}] * 1501}]}))):
+        assert client.post(route, json={**demande, **champs}, headers=JETON).status_code == 422, list(champs)
+
+    with caplog.at_level(logging.INFO, "combo-solver"):
+        reponse = client.post(route, json=demande, headers=JETON)
+    assert (reponse.status_code, reponse.json()) == (200, {"lignes": []})
+    assert not any(str(code) in caplog.text for code in (*HERO["deck"], *DEFENSES)), "aucune carte dans les journaux"
+
+
+@pytest.mark.skipif(not MOTEUR_DISPONIBLE, reason="Moteur non construit : lancer ./build_core.sh")
+def test_les_lignes_d_un_deck_se_renvoient_avec_ses_coups(client, monkeypatch):
+    """Rendues avec le repère de leur combo, elles partent telles quelles avec un coup. Un seul travail de nuit à la fois."""
+    etat = client.post("/simulation/etat", json=HERO, headers=JETON).json()
+    stratos = next(option["index"] for option in etat["decision"]["options"]
+                   if (option["action"], option["code"]) == ("invocation-normale", STRATOS))
+    combo = {**COMBO, "lignes": [{"nom": "A", "choix": [{"indices": [stratos]}]}]}
+    demande = {**DECK_A_APPRENDRE, "combos": [combo]}
+
+    lignes = client.post("/simulation/bot/combos", json=demande, headers=JETON).json()["lignes"]
+
+    assert [ligne["combo"] for ligne in lignes] == ["12"]
+    coup = client.post("/simulation/bot", json={**DUEL_CONTRE_LE_BOT, "lignes": [ligne["ligne"] for ligne in lignes]}, headers=JETON)
+    assert coup.status_code == 200 and coup.json()["choix"]
+    with service.APPRENTISSAGE._verrou:
+        assert client.post("/simulation/bot/combos", json=demande, headers=JETON).status_code == 503
 
 
 def test_apprendre_demande_le_jeton_et_borne_ses_entrees(client):

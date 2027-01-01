@@ -17,12 +17,13 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cached_property, partial
+from typing import NamedTuple
 
 from .. import messages as M
 from ..ocg import (
     DUEL_STATUS_END, LOCATION_DECK, LOCATION_EXTRA, LOCATION_GRAVE, LOCATION_HAND, LOCATION_MZONE, LOCATION_REMOVED,
-    LOCATION_SZONE, POS_FACEDOWN, TYPE_FUSION, TYPE_LINK, TYPE_MONSTER, TYPE_NORMAL, TYPE_SPELL, TYPE_SYNCHRO, TYPE_TRAP,
-    TYPE_XYZ, Duel, Engine)
+    LOCATION_SZONE, POS_FACEDOWN, QUERY_STATUS, STATUS_DISABLED, TYPE_FUSION, TYPE_LINK, TYPE_MONSTER, TYPE_NORMAL, TYPE_SPELL,
+    TYPE_SYNCHRO, TYPE_TRAP, TYPE_XYZ, Duel, Engine)
 from ..simulateur import (
     LIMITE_MESSAGES, Choix, DecisionNonSupportee, PartieSimulee, _Decision, _duel, _reponse_automatique,
     decision_exposee)
@@ -31,7 +32,9 @@ ZONES = (LOCATION_DECK, LOCATION_HAND, LOCATION_MZONE, LOCATION_SZONE, LOCATION_
 TYPES_EXTRA = TYPE_FUSION | TYPE_SYNCHRO | TYPE_XYZ | TYPE_LINK
 SANS_RANG = -1  # rang d'une carte dans un deck : personne ne le connaît
 CARTES_ANNONCEES = {M.MSG_HINT, M.MSG_CONFIRM_DECKTOP}  # carte qui va être posée ou invoquée, dessus du deck retourné
-MESSAGES_LUS = M.DECISIONS | CARTES_ANNONCEES | {M.MSG_RETRY, M.MSG_NEW_TURN, M.MSG_WIN}  # les autres ne servent qu'à l'écran
+INVOQUEES_OU_POSEES = {M.MSG_SUMMONING, M.MSG_SET}
+# Les autres ne servent qu'à l'écran.
+MESSAGES_LUS = M.DECISIONS | CARTES_ANNONCEES | INVOQUEES_OU_POSEES | {M.MSG_RETRY, M.MSG_NEW_TURN, M.MSG_WIN}
 DECISIONS_OUVERTES = {M.MSG_SELECT_IDLECMD, M.MSG_SELECT_BATTLECMD, M.MSG_SELECT_CHAIN}  # aucun effet en train de se résoudre
 TIRAGES_ECARTES = 64  # nombres au hasard sautés, au plus, pour que l'essai ne devine pas les prochains tirages du duel
 
@@ -46,14 +49,32 @@ class CoupRefuse(Exception):
     """Réponse que le moteur de règles n'accepte pas."""
 
 
+class Maillon(NamedTuple):
+    """Effet activé qui attend sa résolution : les deux camps le voient."""
+    code: int
+    camp: int
+    sans_effet: bool  # sa carte est sur le terrain et ses effets y sont annulés
+
+
+class CoupPrevu(NamedTuple):
+    cle: int  # décision à laquelle il répond (`Decision.cle`)
+    indices: tuple[int, ...]
+    valeur: int | None = None
+    main: tuple[int, ...] | None = None  # rangs des cartes de la main (`Decision.main`), s'ils doivent aussi correspondre
+
+    def repond_a(self, decision: "Decision") -> bool:
+        return self.cle == decision.cle and self.main in (None, decision.main)
+
+
 class Decision:
     """Décision du moteur telle que la voit le joueur qui la prend.
 
     Ses options sont rangées par carte : dans le moteur, elles suivent l'ordre du deck et citent les cartes cachées.
     """
 
-    def __init__(self, message: M.Message, exposee: _Decision):
+    def __init__(self, message: M.Message, exposee: _Decision, indice: int = 0):
         self.message, self.exposee = message, exposee
+        self.indice = indice  # texte affiché au joueur pour ce choix (HINTMSG_* des scripts), 0 si la carte n'en donne pas
         self.joueur, self.type, self.min, self.max = message.joueur, exposee.type, exposee.min, exposee.max
         vues = [self._vue(option) for option in exposee.options]
         self.rangs = sorted(range(len(vues)), key=lambda rang: (repr(vues[rang]), rang))
@@ -65,13 +86,19 @@ class Decision:
             return option.action, code, 0, 0, 0, option.description, _precisions(option)
         if loc.controleur != self.joueur and face_cachee(loc.location, loc.position):
             code = 0
-        rang = SANS_RANG if loc.location == LOCATION_DECK else loc.sequence
+        rang = SANS_RANG if loc.location in (LOCATION_DECK, LOCATION_HAND) else loc.sequence
         return option.action, code, loc.controleur, loc.location, rang, option.description, _precisions(option)
 
     @cached_property
     def cle(self) -> int:
         """Identifie la décision d'un essai à l'autre, et de l'essai à la vraie partie."""
         return hash((self.type, self.min, self.max, self.options))
+
+    @property
+    def main(self) -> tuple[int, ...]:
+        """Rangs des cartes de la main proposées : ils changent à chaque mélange, donc après chaque recherche dans le deck."""
+        locs = (self.exposee.options[rang].loc for rang in self.rangs)
+        return tuple(loc.sequence for loc in locs if loc and loc.location == LOCATION_HAND)
 
     def passer(self) -> tuple[int, ...]:
         """Réponse « passer », vide si la décision ne le permet pas."""
@@ -98,12 +125,14 @@ def face_cachee(zone: int, position: int) -> bool:
 class Deroulement:
     """Duel mené décision par décision, à la place des deux camps."""
 
-    def __init__(self, duel: Duel, camp: int):
-        self.duel, self.camp = duel, camp
+    def __init__(self, duel: Duel, camp: int, joueurs: tuple[int, ...] = (0, 1)):
+        self.duel, self.camp, self.joueurs = duel, camp, joueurs  # un joueur absent de `joueurs` n'a rien à décider
         self.tour = 0
         self.gagnant: int | None = None
+        self.sorties: set[tuple[int, int, int]] = set()  # (tour, camp, code) : invocations normales et cartes posées
         # Cartes de deck, (camp, code), citées depuis la dernière décision ouverte : l'effet en cours peut en tenir une.
         self.tenues: set[tuple[int, int]] = set()
+        self.indices: dict[int, int] = {}  # texte affiché à chaque joueur pour son prochain choix
 
     @property
     def joueur_du_tour(self) -> int:
@@ -118,9 +147,10 @@ class Deroulement:
             message = self._lire(bruts)
             if self.gagnant is not None or statut == DUEL_STATUS_END or message is None:
                 return None
-            automatique = _reponse_automatique(message, (0, 1))
+            indice = self.indices.pop(message.joueur, 0)
+            automatique = _reponse_automatique(message, self.joueurs)
             if automatique is None:
-                return Decision(message, decision_exposee(message))
+                return Decision(message, decision_exposee(message), indice)
             self.duel.repondre(automatique)
         return None
 
@@ -135,6 +165,8 @@ class Deroulement:
             self._suivre_les_cartes_tenues(message)
             if message.type in M.DECISIONS:
                 decision = message
+            elif message.type in INVOQUEES_OU_POSEES:
+                self.sorties.update((self.tour, carte.loc.controleur, carte.code) for carte in message.cartes)
             elif message.type == M.MSG_NEW_TURN:
                 self.tour += 1
             elif message.type == M.MSG_WIN:
@@ -146,6 +178,7 @@ class Deroulement:
             self.tenues.clear()
         if message.type == M.MSG_HINT and message.extra["type"] == M.HINT_SELECTMSG:
             self.tenues.add((message.joueur, message.extra["donnee"]))
+            self.indices[message.joueur] = message.extra["donnee"]
         self.tenues.update((carte.loc.controleur, carte.code) for carte in message.cartes if carte.loc.location == LOCATION_DECK)
 
     def repondre(self, decision: Decision, indices: Iterable[int] = (), valeur: int | None = None):
@@ -209,6 +242,16 @@ class Position:
     def vue(self) -> dict[int, dict[int, list[tuple[int, int]]]]:
         return self._deroulement.vue()
 
+    def chaine(self) -> list[Maillon]:
+        """Effets en attente, le dernier activé à la fin."""
+        duel, maillons = self._deroulement.duel, []
+        for lien in duel.terrain()["chaine"]:
+            camp, zone, rang = lien["controleur"], lien["location"], lien["sequence"]
+            cartes = duel.details(camp, zone, QUERY_STATUS) if zone in (LOCATION_MZONE, LOCATION_SZONE) else []
+            carte = cartes[rang] if rang < len(cartes) else None
+            maillons.append(Maillon(lien["code"], camp, bool(carte and carte["statut"] & STATUS_DISABLED)))
+        return maillons
+
     def cartes_connues(self) -> list[int]:
         """Cartes que le bot peut déclarer : les siennes, celles qu'il voit et celles qu'il imagine."""
         vues = [code for zones in self.vue().values() for cartes in zones.values() for code, _ in cartes if code]
@@ -225,8 +268,8 @@ class Position:
     def essayer[T](self, jouer: Callable[[Deroulement], T], graine: int, delai: float | None = None) -> T | None:
         return self.lancer(jouer, graine).resultat(delai)
 
-    def realiser(self, suite: list[tuple[int, tuple[int, ...], int | None]], delai: float | None = None) -> list[Choix]:
-        """Joue dans la vraie partie la suite prévue par le bot, (clé de la décision, options, valeur), et rend ses choix.
+    def realiser(self, suite: list[CoupPrevu], delai: float | None = None) -> list[Choix]:
+        """Joue dans la vraie partie la suite prévue par le bot, et rend ses choix.
 
         S'arrête dès que la partie ne pose plus la décision prévue, ou que l'autre camp a autre chose à faire que passer.
         """
@@ -256,17 +299,17 @@ class Position:
         alea.shuffle(codes)
         return (_reecrire(self.camp, LOCATION_DECK, rang, code) for rang, code in zip(rangs, codes))
 
-    def _realiser(self, suite: list[tuple[int, tuple[int, ...], int | None]]) -> list[Choix]:
+    def _realiser(self, suite: list[CoupPrevu]) -> list[Choix]:
         deroulement, decision, choix = self._deroulement, self.decision, []
         try:
-            for cle, indices, valeur in suite:
+            for prevu in suite:
                 while decision is not None and decision.joueur != self.camp and (passer := decision.passer()):
                     deroulement.repondre(decision, passer)
                     decision = deroulement.suivante()
-                if decision is None or decision.cle != cle or deroulement.tour != self.tour:
+                if decision is None or not prevu.repond_a(decision) or deroulement.tour != self.tour:
                     break
-                coup = decision.choix(indices, valeur)
-                deroulement.repondre(decision, indices, valeur)
+                coup = decision.choix(prevu.indices, prevu.valeur)
+                deroulement.repondre(decision, prevu.indices, prevu.valeur)
                 decision = deroulement.suivante()
                 choix.append(coup)
         except (CoupRefuse, DecisionNonSupportee):

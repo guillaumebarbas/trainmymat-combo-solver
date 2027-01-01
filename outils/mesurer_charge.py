@@ -4,7 +4,7 @@
 Usage : COMBO_SOLVER_TOKEN=… .venv/bin/python -m outils.mesurer_charge <decks.json> --url http://localhost:8002
 
 `decks.json` : liste de decks {"name", "main": [codes], "extra": [codes]}, avec "savoir" s'ils ont été appris
-(`outils/apprendre_decks.py`). Les autres parties avancent dans un duel déjà joué, une demande toutes les `--pause`
+(`outils/apprendre_decks.py`) et "lignes" s'ils ont des combos. Les autres parties avancent dans un duel déjà joué, une demande toutes les `--pause`
 secondes par joueur. Chaque duel contre le bot fait jouer les deux camps par le bot, sans temps mort : c'est plus lourd
 qu'un vrai duel, où le bot attend son adversaire. Les deux mesures s'alternent (`--series`) pour que la charge de la
 machine pèse autant sur l'une que sur l'autre. Avec `--apprentissage`, chaque série attend la fin du deck commencé :
@@ -37,7 +37,7 @@ class Service:
     bot: str = "/simulation/bot"
     apprentissage: str = "/simulation/bot/apprentissage"
     champs: dict = field(default_factory=dict)  # ajoutés à chaque demande d'état
-    savoirs: dict[tuple, list] = field(default_factory=dict)  # par deck, envoyés avec les coups du bot qui le joue
+    connus: dict[tuple, dict] = field(default_factory=dict)  # savoir et combos de chaque deck, envoyés avec les coups du bot
 
     def appeler(self, chemin: str, corps: dict, delai: float = 30) -> tuple[dict, float]:
         requete = urllib.request.Request(self.url + chemin, json.dumps(corps).encode(),
@@ -72,9 +72,7 @@ def jouer(service: Service, partie: dict, demande_bot: dict, coups: Coups, arret
         decision = etat["decision"]
         if not suite or suite[0]["empreinte"] != decision["empreinte"]:
             deck = (partie["adversaire"] if decision["joueur"] else partie)["deck"]
-            demande = {**partie, **demande_bot, "choix": choix, "camp": decision["joueur"]}
-            if savoir := service.savoirs.get(tuple(deck)):
-                demande["savoir"] = savoir
+            demande = {**partie, **demande_bot, **service.connus.get(tuple(deck), {}), "choix": choix, "camp": decision["joueur"]}
             debut = time.perf_counter()
             try:
                 reponse, duree = service.appeler(service.bot, demande)
@@ -208,7 +206,7 @@ def main():
     decks = json.loads(lues.decks.read_text())
     reserve = sorted({code for deck in decks for code in deck["main"] + deck["extra"]})
     service = Service(lues.url, {"X-Solver-Token": os.environ["COMBO_SOLVER_TOKEN"]},
-                      savoirs={tuple(deck["main"]): deck.get("savoir") for deck in decks})
+                      connus={tuple(deck["main"]): {cle: deck[cle] for cle in ("savoir", "lignes") if deck.get(cle)} for deck in decks})
     comparer(service, decks, {"niveau": lues.niveau, "reserve": reserve}, lues)
 
 

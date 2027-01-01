@@ -18,13 +18,15 @@ from ..cartes import Donnees, donnees_du_service
 from ..ocg import Engine
 from ..simulateur import Choix, PartieSimulee
 from .apprentissage import apprendre
+from .lignes import Ligne
 from .niveaux import NIVEAUX, reflechir
 from .savoir import Savoir
+from .tri import Combo, LigneTriee, trier
 
 ECHEANCE = 4.5  # secondes pour un coup, attente comprise : 5 s au plus pour le joueur, réseau compris
 PRIORITE = 10  # `nice` : le processeur va d'abord aux parties
 DEMANDES_PAR_PROCESSUS = 500  # le moteur garde les scripts lus : un processus neuf rend cette mémoire
-ARRET = 285  # secondes : au-delà, un apprentissage est abandonné, avant que le backend cesse de l'attendre (300 s)
+ARRET = 285  # secondes : au-delà, un apprentissage ou un tri est abandonné, avant que le backend cesse de l'attendre (300 s)
 
 
 class BotOccupe(RuntimeError):
@@ -39,6 +41,7 @@ class Demande:
     reserve: tuple[int, ...]
     niveau: str
     savoir: Savoir | None  # ce que le bot a appris du deck qu'il joue
+    lignes: tuple[Ligne, ...]  # combos qu'il en connaît, le meilleur d'abord
     echeance: float  # sur l'horloge `time.monotonic`, commune aux processus d'une machine
 
 
@@ -55,10 +58,11 @@ class Reflexions:
         self._executeur: ProcessPoolExecutor | None = None
 
     def demander(self, partie: PartieSimulee, choix: list[Choix], camp: int, reserve: tuple[int, ...],
-                 niveau: str, savoir: Savoir | None = None) -> CoupDuBot:
+                 niveau: str, savoir: Savoir | None = None, lignes: tuple[Ligne, ...] = ()) -> CoupDuBot:
         """Coup du bot ; `PositionInvalide` si la décision n'est pas à lui, `BotOccupe` si rien ne vient à temps."""
         debut = time.monotonic()
-        reflexion = self._soumettre(_reflechir, Demande(partie, choix, camp, reserve, niveau, savoir, debut + ECHEANCE))
+        demande = Demande(partie, choix, camp, reserve, niveau, savoir, lignes, debut + ECHEANCE)
+        reflexion = self._soumettre(_reflechir, demande)
         try:
             coups, commence = reflexion.result(ECHEANCE)
         except (DelaiDepasse, BrokenProcessPool) as erreur:
@@ -87,7 +91,8 @@ class Reflexions:
 
 
 class Apprentissage:
-    """Un deck à la fois, dans un processus lancé pour lui : les coups des parties gardent les leurs."""
+    """Travail de nuit sur les decks des bots : apprendre à les jouer, trier leurs combos. Un deck à la fois, dans un
+    processus lancé pour lui : les coups des parties gardent les leurs."""
 
     def __init__(self, secondes: float, arret: float = ARRET):
         self._secondes, self._arret = secondes, arret
@@ -99,14 +104,22 @@ class Apprentissage:
 
     def apprendre(self, main: tuple[int, ...], extra: tuple[int, ...], reserve: tuple[int, ...],
                   su: Savoir | None = None) -> tuple[list[list], int]:
-        """Savoir du deck, en JSON, et nombre de duels joués ; `BotOccupe` si un autre deck s'apprend ou si c'est trop long."""
+        """Savoir du deck, en JSON, et nombre de duels joués ; `BotOccupe` si un autre deck est en cours ou si c'est trop long."""
+        return self._seul(_apprendre, main, extra, reserve, self._secondes, su)
+
+    def trier(self, main: tuple[int, ...], extra: tuple[int, ...], reserve: tuple[int, ...],
+              combos: list[Combo]) -> list[LigneTriee]:
+        """Les lignes de ces combos qui servent à ce deck, la meilleure d'abord ; `BotOccupe` dans les mêmes cas."""
+        return self._seul(_trier, main, extra, reserve, combos)
+
+    def _seul[T](self, tache: Callable[..., T], *args) -> T:
         if not self._verrou.acquire(blocking=False):
-            raise BotOccupe("Le bot apprend déjà un autre deck.")
+            raise BotOccupe("Le bot travaille déjà sur un autre deck.")
         try:
             with get_context("spawn").Pool(1, ceder_le_processeur) as processus:  # arrêté en sortant, quoi qu'il fasse
-                return processus.apply_async(_apprendre, (main, extra, reserve, self._secondes, su)).get(self._arret)
+                return processus.apply_async(tache, args).get(self._arret)
         except TropLong as erreur:
-            raise BotOccupe("Le bot n'a pas fini d'apprendre ce deck à temps.") from erreur
+            raise BotOccupe("Le bot n'a pas fini avec ce deck à temps.") from erreur
         finally:
             self._verrou.release()
 
@@ -123,13 +136,17 @@ def _reflechir(demande: Demande) -> tuple[list[Choix], float]:
     commence = time.monotonic()
     moteur = _moteur(donnees_du_service().actives())
     return (reflechir(moteur, demande.partie, demande.choix, demande.camp, demande.reserve, NIVEAUX[demande.niveau],
-                      demande.savoir, demande.echeance), commence)
+                      demande.savoir, demande.echeance, lignes=demande.lignes), commence)
 
 
 def _apprendre(main: tuple[int, ...], extra: tuple[int, ...], reserve: tuple[int, ...], secondes: float,
                su: Savoir | None) -> tuple[list[list], int]:
     savoir, duels = apprendre(_moteur(donnees_du_service().actives()), main, extra, reserve, secondes, su=su)
     return savoir.ecrire(), duels
+
+
+def _trier(main: tuple[int, ...], extra: tuple[int, ...], reserve: tuple[int, ...], combos: list[Combo]) -> list[LigneTriee]:
+    return trier(_moteur(donnees_du_service().actives()), main, extra, reserve, combos)
 
 
 @lru_cache(maxsize=1)

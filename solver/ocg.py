@@ -67,9 +67,12 @@ QUERY_DEFENSE = 0x200
 QUERY_OVERLAY_CARD = 0x10000
 QUERY_COUNTERS = 0x20000
 QUERY_OWNER = 0x40000
+QUERY_STATUS = 0x80000
 QUERY_IS_PUBLIC = 0x100000
 QUERY_LINK = 0x800000
 QUERY_END = 0x80000000
+
+STATUS_DISABLED = 0x1  # carte du terrain dont les effets sont annulés
 
 DUEL_STATUS_END = 0
 DUEL_STATUS_AWAITING = 1
@@ -653,7 +656,7 @@ def lire_details_location(brut: bytes) -> list[dict | None]:
 
 _CHAMPS_ENTIERS = {
     QUERY_CODE: "code", QUERY_POSITION: "position", QUERY_TYPE: "type", QUERY_LEVEL: "niveau",
-    QUERY_RANK: "rang", QUERY_OWNER: "proprietaire", QUERY_IS_PUBLIC: "public",
+    QUERY_RANK: "rang", QUERY_OWNER: "proprietaire", QUERY_STATUS: "statut", QUERY_IS_PUBLIC: "public",
 }
 
 

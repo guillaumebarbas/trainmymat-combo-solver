@@ -57,6 +57,10 @@ class Interruptions:
         """Force de la carte dans cette zone, posée ou non."""
         return max(self.force(code, zone, position) for position in (0, POS_FACEDOWN))
 
+    def annule(self, code: int) -> bool:
+        """La carte peut annuler un effet ou une invocation, d'où qu'elle se joue."""
+        return ANNULE in self._lire(code).forces.values()
+
     def verrou(self, code: int, zone: int, position: int) -> float:
         """0 si la carte n'empêche pas l'autre camp d'activer, de là où elle est."""
         return 0 if position & POS_FACEDOWN else self._lire(code).verrous.get(zone, 0)

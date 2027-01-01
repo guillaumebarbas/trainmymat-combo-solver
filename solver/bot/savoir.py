@@ -14,7 +14,7 @@ type Action = tuple[int, str, int, int]  # (carte qui agit, ou 0 pour toutes ; a
 
 # Façon de jouer du bot. À augmenter à la main quand ses règles ou ses réglages changent ce qu'il apprend : le backend fait
 # alors réapprendre chaque deck une fois, la nuit, et l'ancien savoir sert en attendant.
-VERSION_DU_BOT = 1
+VERSION_DU_BOT = 2
 PARTOUT = 0
 FORCE_MAX = 5  # au-delà, le bot n'essaierait plus rien d'autre
 JOUER_UNE_CARTE = {"commande", "combat", "chaine"}
@@ -59,9 +59,14 @@ class Savoir:
 def _actions(decision: Decision, carte: int) -> list[tuple[Action, Action]]:
     """Chaque option deux fois : quelle que soit la carte qui agit, et avec elle."""
     indice = decision.exposee.description
-    libelles = [(" ".join((action, *(str(valeur) for _, valeur in precisions))), code, effet or indice)
+    libelles = [(libelle(action, precisions), code, effet or indice)
                 for action, code, _, _, _, effet, precisions in decision.options]
     return [((PARTOUT, *libelle), (carte, *libelle)) for libelle in libelles]
+
+
+def libelle(action: str, precisions: tuple) -> str:
+    """Action et ses précisions (position, valeur annoncée…), écrites de la même façon d'un duel à l'autre."""
+    return " ".join((action, *(str(valeur) for _, valeur in precisions)))
 
 
 def carte_qui_agit(decision: Decision, indices: tuple[int, ...], carte: int) -> int:
